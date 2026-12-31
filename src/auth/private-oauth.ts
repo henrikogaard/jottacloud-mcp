@@ -93,6 +93,7 @@ export class PrivateOAuth implements OAuthServerProvider {
     private readonly password: string,
     private readonly redirects: string[],
     private readonly roots: string[],
+    private readonly httpAgentTools = false,
   ) {
     if (password.length < 32)
       throw new Error(
@@ -180,7 +181,7 @@ export class PrivateOAuth implements OAuthServerProvider {
     res
       .type("html")
       .send(
-        `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect Jottacloud</title><body><main><h1>Connect your Jottacloud files</h1><p>This is a private connection to the service owner's account.</p><p>Allow ${escape(client.client_name ?? "this client")} to read files in:</p><ul>${this.roots.map((r) => `<li>${escape(r)}</li>`).join("")}</ul><p>No upload, move, deletion or sharing is allowed.</p><form method="post" action="/connect"><input type="hidden" name="request" value="${id}"><label>Connection password <input name="password" type="password" autocomplete="current-password" required maxlength="512"></label><p>This is the service connection password, not your Jottacloud password or login token.</p><button name="decision" value="allow">Allow read access</button><button name="decision" value="deny" formnovalidate>Cancel</button></form></main></body></html>`,
+        `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Connect Jottacloud</title><body><main><h1>Connect your Jottacloud files</h1><p>This is a private connection to the service owner's account.</p><p>Allow ${escape(client.client_name ?? "this client")} to read files in:</p><ul>${this.roots.map((r) => `<li>${escape(r)}</li>`).join("")}</ul><p>${this.httpAgentTools ? "Read-only agent tools (directory tree, search, content grep, and file reading) are enabled in addition to the file browser. " : ""}No upload, move, deletion or sharing is allowed.</p><form method="post" action="/connect"><input type="hidden" name="request" value="${id}"><label>Connection password <input name="password" type="password" autocomplete="current-password" required maxlength="512"></label><p>This is the service connection password, not your Jottacloud password or login token.</p><button name="decision" value="allow">Allow read access</button><button name="decision" value="deny" formnovalidate>Cancel</button></form></main></body></html>`,
       );
   }
   async consent(req: Request, res: Response) {
@@ -242,7 +243,11 @@ export class PrivateOAuth implements OAuthServerProvider {
   }
   private policy() {
     return digest(
-      JSON.stringify({ issuer: this.issuer.href, roots: this.roots }),
+      JSON.stringify({
+        issuer: this.issuer.href,
+        roots: this.roots,
+        httpAgentTools: this.httpAgentTools,
+      }),
     );
   }
   private issue(s: State, client: string, family = random()): OAuthTokens {

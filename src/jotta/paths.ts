@@ -46,11 +46,14 @@ export function assertAllowedPath(input: string, roots: string[]): string {
 }
 
 function nEqualsOrUnder(path: string, root: string): boolean {
+  if (root === "/") return path.startsWith("/");
   return path === root || path.startsWith(`${root}/`);
 }
 
 export type JfsMapping = {
   agentPath: string;
+  device: string;
+  devicePrefix: string;
   mount: string;
   restSegments: string[];
   /** Path relative to JFS root URL: {user}/{device}/{mount}/... (unencoded) */
@@ -65,18 +68,39 @@ export function mapAgentPath(
   input: string,
   roots: string[],
   username: string,
-  device: string,
+  defaultDevice: string,
 ): JfsMapping {
   const agentPath = assertAllowedPath(input, roots);
   const segments = agentPath.split("/").filter(Boolean);
   if (segments.length === 0) {
     throw new PathError("Path must include a mountpoint (e.g. /Archive)");
   }
-  const [mount, ...restSegments] = segments;
+
+  let device = defaultDevice;
+  let devicePrefix = "";
+  let mount: string;
+  let restSegments: string[];
+
+  if (segments[0]!.startsWith("@")) {
+    const explicitDevice = segments[0]!.slice(1);
+    if (!explicitDevice) {
+      throw new PathError("Device name cannot be empty (use /@DeviceName/Mount)");
+    }
+    if (segments.length < 2) {
+      throw new PathError(`Device path must include a mountpoint (e.g. /@${explicitDevice}/Backup)`);
+    }
+    device = explicitDevice;
+    devicePrefix = `/@${device}`;
+    mount = segments[1]!;
+    restSegments = segments.slice(2);
+  } else {
+    [mount, ...restSegments] = segments as [string, ...string[]];
+  }
+
   const jfsRelative = [username, device, mount, ...restSegments].join("/");
   const allocatePath = ["", "jfs", device, mount, ...restSegments].join("/");
   const moveDest = `/${jfsRelative}`;
-  return { agentPath, mount, restSegments, jfsRelative, allocatePath, moveDest };
+  return { agentPath, device, devicePrefix, mount, restSegments, jfsRelative, allocatePath, moveDest };
 }
 
 export function encodeJfsPath(jfsRelative: string): string {
@@ -86,10 +110,21 @@ export function encodeJfsPath(jfsRelative: string): string {
     .join("/");
 }
 
-export function agentPathFromJfs(jfsPath: string, username: string, device: string): string {
+export function fileUri(path: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return `jotta://${normalized.split("/").map(encodeURIComponent).join("/")}`;
+}
+
+export function agentPathFromJfs(
+  jfsPath: string,
+  username: string,
+  device: string,
+  defaultDevice = device,
+): string {
   const cleaned = jfsPath.startsWith("/") ? jfsPath : `/${jfsPath}`;
   const prefix = `/${username}/${device}`;
-  if (cleaned === prefix) return "/";
-  if (cleaned.startsWith(`${prefix}/`)) return cleaned.slice(prefix.length);
+  const devicePrefix = device === defaultDevice ? "" : `/@${device}`;
+  if (cleaned === prefix) return devicePrefix || "/";
+  if (cleaned.startsWith(`${prefix}/`)) return `${devicePrefix}${cleaned.slice(prefix.length)}`;
   return cleaned;
 }

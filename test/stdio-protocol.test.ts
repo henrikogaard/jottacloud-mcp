@@ -103,10 +103,25 @@ describe("stdio JSON-RPC smoke (MCP Inspector stand-in)", () => {
 
       assert.equal(tools.error, undefined, tools.error?.message);
       const names = ((tools.result?.tools as { name: string }[] | undefined) ?? []).map((t) => t.name);
-      for (const required of ["login", "list_roots", "list_directory", "search_files", "read_file", "list_trash"]) {
+      for (const required of [
+        "login",
+        "list_roots",
+        "get_account_info",
+        "list_directory",
+        "directory_tree",
+        "get_file_info",
+        "search_files",
+        "search_content",
+        "read_file",
+        "read_multiple_files",
+        "list_trash",
+      ]) {
         assert.ok(names.includes(required), `missing tool ${required}: ${names.join(",")}`);
       }
       assert.ok(!names.includes("write_file"), "read-only mode should omit write tools");
+      assert.ok(!names.includes("edit_file"), "read-only mode should omit edit_file");
+      assert.ok(!names.includes("download_to_local"), "local staging tool should be omitted unless JOTTACLOUD_LOCAL_DIR is set");
+      assert.ok(typeof init.result?.instructions === "string" && init.result.instructions.includes("/Archive"));
 
       const templates = await rpc(child, {
         jsonrpc: "2.0",
