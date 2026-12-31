@@ -43,6 +43,7 @@ Set these variables through the host's secret/configuration facility:
 | `JOTTACLOUD_CONNECT_PASSWORD` | Separate, cryptographically random service password, at least 32 characters. This is not a Jottacloud token/password. Only the account owner should know it. |
 | `JOTTACLOUD_OAUTH_REDIRECTS` | Comma-separated exact callback URLs copied from ChatGPT's connection-management page. No wildcard or guessed callback. |
 | `JOTTACLOUD_OAUTH_STORE` | Optional override for the private OAuth state file; default is beside the Jottacloud token file. Persist it and keep it secret. |
+| `JOTTACLOUD_HTTP_AGENT_TOOLS` | Optional `1` to also expose read-only agent tools (`directory_tree`, `search_files`, `search_content`, `read_file`, `read_multiple_files`) and `jotta:///` resources on `/mcp` for non-UI HTTP agents. Default is `0` (browser UI tools only; never exposes `login`, `/Trash`, local staging, or writes). |
 | `HOST` / `PORT` | Default `127.0.0.1:8787`. Set `HOST=0.0.0.0` only behind the intended private deployment's HTTPS reverse proxy. |
 
 Then run `npm run start:http`. `/healthz` reports process health only; it does not prove login or Jottacloud availability. Connect ChatGPT to `https://<your-host>/mcp`, choose OAuth/DCR with `jottacloud.read`, and approve read access using the service connection password on the service's consent page. Obtain the exact callback from ChatGPT before completing service configuration.

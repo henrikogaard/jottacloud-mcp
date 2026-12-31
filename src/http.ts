@@ -4,7 +4,7 @@ import { JottaClient } from "./jotta/client.js";
 import { PrivateOAuth } from "./auth/private-oauth.js";
 import { createHttpApp } from "./http-app.js";
 async function main() {
-  const config = { ...loadConfig(), readOnly: true };
+  const config = { ...loadConfig(), readOnly: true, localStagingDir: undefined };
   const raw = process.env.JOTTACLOUD_PUBLIC_URL;
   if (!raw)
     throw new Error(
@@ -35,6 +35,7 @@ async function main() {
       .map((s) => s.trim())
       .filter(Boolean),
     config.roots,
+    config.httpAgentTools,
   );
   await oauth.load();
   const client = new JottaClient(config);

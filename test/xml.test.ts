@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  normalizeJfsTimestamp,
   parseJfsXml,
   parseListstreamXml,
   parseMountPoints,
+  parseUserDevices,
   publicDownloadUrl,
   toAgentPath,
   withShareUrls,
@@ -102,14 +104,64 @@ describe("parseListstreamXml", () => {
     assert.equal(entries[1]?.path, "/Archive/docs/b.md");
   });
 
-  it("strips user/device prefix when present", () => {
+  it("strips user/device prefix when present (including non-Jotta devices)", () => {
     const xml = `<file>
       <path>/user1/Jotta/Archive/photos</path>
       <filename>x.jpg</filename>
       <size>9</size>
+      <modified>2026-05-01-T10:15:00Z</modified>
     </file>`;
     const entries = parseListstreamXml(xml);
     assert.equal(entries[0]?.path, "/Archive/photos/x.jpg");
+    assert.equal(entries[0]?.modified, "2026-05-01T10:15:00Z");
+
+    const customXml = `<file>
+      <path>/user1/MacBook/Backup/Docs</path>
+      <filename>plan.md</filename>
+      <size>15</size>
+    </file>`;
+    const customEntries = parseListstreamXml(customXml, {
+      device: "MacBook",
+      devicePrefix: "/@MacBook",
+      username: "user1",
+    });
+    assert.equal(customEntries[0]?.path, "/@MacBook/Backup/Docs/plan.md");
+  });
+});
+
+describe("parseUserDevices and normalizeJfsTimestamp", () => {
+  it("parses account capacity, usage, and linked devices", () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<user>
+  <username>user1</username>
+  <capacity>1000000</capacity>
+  <usage>250000</usage>
+  <devices>
+    <device>
+      <name>Jotta</name>
+      <type>JOTTA</type>
+      <size>200000</size>
+    </device>
+    <device>
+      <name>MacBook</name>
+      <display_name>Henrik MacBook</display_name>
+      <type>MACBOOK</type>
+      <size>50000</size>
+    </device>
+  </devices>
+</user>`;
+    const info = parseUserDevices(xml);
+    assert.equal(info.capacity, 1000000);
+    assert.equal(info.usage, 250000);
+    assert.equal(info.devices.length, 2);
+    assert.equal(info.devices[1]?.name, "MacBook");
+    assert.equal(info.devices[1]?.displayName, "Henrik MacBook");
+  });
+
+  it("normalizes legacy JFS timestamps to ISO-8601", () => {
+    assert.equal(normalizeJfsTimestamp("2018-07-05-T15:08:02Z"), "2018-07-05T15:08:02Z");
+    assert.equal(normalizeJfsTimestamp("2026-12-31T00:00:00Z"), "2026-12-31T00:00:00Z");
+    assert.ok(Number.isFinite(Date.parse(normalizeJfsTimestamp("2018-07-05-T15:08:02Z")!)));
   });
 });
 

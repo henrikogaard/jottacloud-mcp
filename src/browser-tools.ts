@@ -84,7 +84,7 @@ export function registerBrowser(
     {
       title: "Browse Jottacloud",
       description:
-        "Open the Jottacloud file browser or list a folder under the configured roots. Supports pagination. Does not expose file contents.",
+        "Interactive MCP Apps UI tool: open the visual Jottacloud file browser or paginate a folder in the widget. Does not expose file contents. Non-UI agents should prefer list_directory or directory_tree.",
       inputSchema: z.object({
         path: z.string().optional(),
         cursor: z.string().regex(/^\d+$/).optional(),
@@ -116,7 +116,7 @@ export function registerBrowser(
     {
       title: "Search Jottacloud file names",
       description:
-        "Search file and folder names under an allowed folder. Results may be incomplete when a limit is reached; this is not content search.",
+        "Interactive MCP Apps UI tool: search file and folder names in the browser widget. Results may be incomplete when a limit is reached; non-UI agents should prefer search_files.",
       inputSchema: z.object({
         path: z.string(),
         query: z.string().min(1).max(200),

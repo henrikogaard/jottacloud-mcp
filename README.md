@@ -109,7 +109,7 @@ Node 20.19+ (Node 22 recommended).
 JOTTACLOUD_LOGIN_TOKEN='…' node dist/index.js --login
 ```
 
-Refresh tokens are stored at `~/.config/jottacloud-mcp/tokens.json` (`0600`). Do not share that file. **One MCP process per store** — refresh-token rotation will kill the session if two processes race.
+Refresh tokens are stored at `~/.config/jottacloud-mcp/tokens.json` (`0600`). Do not share that file across unrelated machines. Local multi-process access coordinates refresh rotation with a lock and adopts tokens refreshed by sibling processes, though using separate stores per independent host/service is still recommended.
 
 The personal login token is **one-shot**. After a successful exchange, the store is enough.
 
@@ -182,9 +182,13 @@ JOTTACLOUD_READ_ONLY = "1"
 | `JOTTACLOUD_LOGIN_TOKEN` | One-shot personal login token (bootstrap) |
 | `JOTTACLOUD_TOKEN_STORE` | Override token file path |
 | `HTTPS_PROXY` | Send every request through this proxy (for hosts that confine the server to one) |
-| `JOTTACLOUD_ROOTS` | Allowed path prefixes (default `/Archive`) |
+| `JOTTACLOUD_ROOTS` | Allowed path prefixes (default `/Archive`; add `/Sync` or other devices via `/@DeviceName/Mount`) |
 | `JOTTACLOUD_READ_ONLY` | `1` (default) omits write tools; `0` enables them |
 | `JOTTACLOUD_DEVICE` / `JOTTACLOUD_MOUNT` | Defaults `Jotta` / `Archive` |
+| `JOTTACLOUD_LOCAL_DIR` | Optional sandboxed local directory to enable `download_to_local` (and `upload_from_local` when writable) |
+| `JOTTACLOUD_LOCAL_MAX_BYTES` | Max bytes per local staging transfer (default `104857600`, 100 MB) |
+| `JOTTACLOUD_CACHE_TTL_MS` | Short-TTL in-memory `liststream` cache in ms (default `60000`; `0` disables) |
+| `JOTTACLOUD_HTTP_AGENT_TOOLS` | `1` exposes read-only agent tools & `jotta:///` resources on HTTP `/mcp` alongside the UI browser (default `0`, UI-only) |
 | `JOTTACLOUD_LIVE_TEST` | `1` enables live API tests (not used in CI) |
 
 ## Tools and resources
@@ -195,27 +199,34 @@ Read (always):
 | --- | --- |
 | `login` | Elicit / exchange a personal login token |
 | `list_roots` | Configured roots + discovered mounts |
-| `list_directory` | Folder listing with cursor pagination |
-| `get_file_info` | Metadata only |
-| `search_files` | `?mode=liststream` + local name filter; walk fallback |
-| `read_file` | Capped text / base64; `head` / `tail` / `max_bytes` |
+| `get_account_info` | Storage quota, linked devices, mounts, and active roots |
+| `list_directory` | Sorted folder listing with cursor pagination (excludes soft-deleted items by default) |
+| `directory_tree` | Bounded recursive tree view using cached `liststream` |
+| `get_file_info` | Metadata + `jotta:///` resource link without downloading content |
+| `search_files` | Cached `liststream` / walk search by path tokens, globs, extensions, MIME, size, or modified date with pagination |
+| `search_content` | Bounded grep across text/code/Markdown (and optionally PDF/Office) files under a folder |
+| `read_file` | UTF-8 text (`offset`/`head`/`tail` or `start_line`/`end_line`), PDF/DOCX/XLSX/PPTX/ODF text extraction (`start_page`/`end_page`/`sheet`), and native MCP image blocks with thumbnail fallback |
+| `read_multiple_files` | Batch read up to 20 files with shared byte budget and per-file error isolation |
 | `list_trash` | List `/Trash` without making it a general root |
+| `download_to_local` | *(when `JOTTACLOUD_LOCAL_DIR` is set)* Stream remote files to a sandboxed local staging directory with MD5 check |
 
 Write (if `JOTTACLOUD_READ_ONLY=0`):
 
 | Tool | Role |
 | --- | --- |
-| `write_file` | Create/overwrite (capped) |
+| `write_file` | Create/overwrite (capped); supports `expected_md5` optimistic locking |
+| `edit_file` | Targeted find-and-replace on UTF-8 text files with `expected_md5` and `dry_run` diff preview |
 | `create_directory` | `mkDir`, parents as needed |
 | `copy_file` | `cp` / `cpDir` |
 | `move_file` | `mv` / `mvDir` |
 | `restore_file` | Move out of `/Trash` into an allowed root |
 | `delete_file` | Soft-delete to trash; requires `confirm=true` |
 | `create_share_link` / `revoke_share_link` | `enableShare` / `disableShare` |
+| `upload_from_local` | *(when `JOTTACLOUD_LOCAL_DIR` is set)* Stream local files up to Jottacloud with MD5 dedup and resume |
 
-**Resources:** `jotta:///{+path}` (for example `jotta:///Archive/docs/note.md`). Same size caps as `read_file`. The template is advertised; the whole account is not enumerated in `resources/list`.
+**Resources & Prompts:** `jotta:///{+path}` (for example `jotta:///Archive/docs/note.md`) reads files (including extracted document text) and JSON directory listings, exposes configured roots via `resources/list`, and supports live path autocompletion. Built-in prompts: `find_in_jottacloud`, `summarize_folder`, and `recent_changes`.
 
-Paths look like `/Archive/docs/note.md`.
+Paths look like `/Archive/docs/note.md` (or `/@DeviceName/Backup/docs/note.md` when configured in `JOTTACLOUD_ROOTS`).
 
 ## File browser and plugin packages
 

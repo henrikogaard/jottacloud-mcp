@@ -13,6 +13,7 @@ export type JfsEntry = {
   created?: string;
   state?: string;
   uuid?: string;
+  revision?: number;
   deleted?: boolean;
   publicURI?: string;
   publicSharePath?: string;
@@ -30,11 +31,36 @@ export type JfsListing = {
 export type JfsFile = JfsEntry & { kind: "file" };
 export type JfsNode = JfsListing | JfsFile;
 
+export type JfsDevice = {
+  name: string;
+  displayName?: string;
+  type?: string;
+  size?: number;
+  modified?: string;
+  mountPoints?: string[];
+};
+
+export type JfsUserInfo = {
+  username?: string;
+  capacity?: number;
+  usage?: number;
+  devices: JfsDevice[];
+};
+
+export type ParsePathOptions = {
+  device?: string;
+  devicePrefix?: string;
+  username?: string;
+};
+
 const parser = new XMLParser({
   ignoreAttributes: false,
   attributeNamePrefix: "@_",
   textNodeName: "#text",
   trimValues: true,
+  parseTagValue: false,
+  htmlEntities: true,
+  processEntities: { enabled: true, maxTotalExpansions: 5_000, maxExpandedLength: 262_144 },
 });
 
 function asArray<T>(value: T | T[] | undefined): T[] {
@@ -58,22 +84,48 @@ function text(node: unknown): string | undefined {
   return undefined;
 }
 
-function stripUserDevice(jfsPath: string): string {
-  const cleaned = jfsPath.startsWith("/") ? jfsPath : `/${jfsPath}`;
-  const parts = cleaned.split("/").filter(Boolean);
-  if (parts.length >= 2) {
-    return `/${parts.slice(2).join("/")}`;
-  }
-  return cleaned;
+/**
+ * Normalize legacy JFS timestamps like `2018-07-05-T15:08:02Z` to valid ISO-8601
+ * (`2018-07-05T15:08:02Z`) so `Date.parse()` and chronological sorting work.
+ */
+export function normalizeJfsTimestamp(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  return raw.replace(/^(\d{4}-\d{2}-\d{2})-T/, "$1T");
 }
 
-function mapFile(raw: Record<string, unknown>, folderPath?: string): JfsFile {
+function withDevicePrefix(path: string, devicePrefix?: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  if (!devicePrefix) return normalized;
+  const cleanPrefix = devicePrefix.startsWith("/") ? devicePrefix.replace(/\/+$/, "") : `/${devicePrefix.replace(/\/+$/, "")}`;
+  if (normalized === cleanPrefix || normalized.startsWith(`${cleanPrefix}/`)) {
+    return normalized;
+  }
+  return `${cleanPrefix}${normalized === "/" ? "" : normalized}`;
+}
+
+function stripUserDevice(jfsPath: string, devicePrefix?: string): string {
+  const cleaned = jfsPath.startsWith("/") ? jfsPath : `/${jfsPath}`;
+  const parts = cleaned.split("/").filter(Boolean);
+  const stripped = parts.length >= 2 ? `/${parts.slice(2).join("/")}` : cleaned;
+  return withDevicePrefix(stripped, devicePrefix);
+}
+
+function mapFile(
+  raw: Record<string, unknown>,
+  folderPath?: string,
+  devicePrefix?: string,
+  fromParentListing = false,
+): JfsFile {
   const name = attr(raw, "name") ?? "unknown";
   const rev = (raw.currentRevision ?? {}) as Record<string, unknown>;
-  const parent = folderPath ?? stripUserDevice(text(raw.path) ?? "");
-  const path = parent.endsWith(`/${name}`) || parent === `/${name}` || parent === name
-    ? (parent.startsWith("/") ? parent : `/${parent}`)
-    : `${parent === "/" ? "" : parent}/${name}`.replace(/\/+/g, "/").replace(/^([^/])/, "/$1");
+  const parent = folderPath ?? stripUserDevice(text(raw.path) ?? "", devicePrefix);
+  const joined =
+    !fromParentListing && (parent.endsWith(`/${name}`) || parent === `/${name}` || parent === name)
+      ? parent.startsWith("/")
+        ? parent
+        : `/${parent}`
+      : `${parent === "/" ? "" : parent}/${name}`.replace(/\/+/g, "/").replace(/^([^/])/, "/$1");
+  const path = withDevicePrefix(joined, devicePrefix);
   return {
     kind: "file",
     name,
@@ -82,9 +134,10 @@ function mapFile(raw: Record<string, unknown>, folderPath?: string): JfsFile {
     size: numberish(text(rev.size) ?? text(raw.size)),
     mime: text(rev.mime) ?? text(raw.mime),
     md5: text(rev.md5) ?? text(raw.md5),
-    modified: text(rev.modified) ?? text(raw.modified),
-    created: text(rev.created) ?? text(raw.created),
+    modified: normalizeJfsTimestamp(text(rev.modified) ?? text(raw.modified)),
+    created: normalizeJfsTimestamp(text(rev.created) ?? text(raw.created)),
     state: text(rev.state) ?? text(raw.state),
+    revision: numberish(text(rev.number)),
     deleted: attr(raw, "deleted") != null,
     publicURI: text(raw.publicURI) ?? attr(raw, "publicURI"),
     publicSharePath: text(raw.publicSharePath) ?? attr(raw, "publicSharePath"),
@@ -121,24 +174,31 @@ function throwIfJfsError(data: Record<string, unknown>): void {
   throw new Error(`Jottacloud error ${code}: ${message}`);
 }
 
-/** Convert JFS or liststream path text into an agent path (`/Archive/...`). */
-export function toAgentPath(rawPath: string, filename?: string): string {
+/** Convert JFS or liststream path text into an agent path (`/Archive/...` or `/@Device/Mount/...`). */
+export function toAgentPath(rawPath: string, filename?: string, opts?: ParsePathOptions): string {
   let p = rawPath.startsWith("/") ? rawPath : `/${rawPath}`;
   const parts = p.split("/").filter(Boolean);
-  if (parts.length >= 2 && parts[1]?.toLowerCase() === "jotta") {
+  const expectedDevice = (opts?.device ?? "Jotta").toLowerCase();
+  const hasUserDevicePrefix =
+    opts?.username != null
+      ? parts.length >= 3 &&
+        parts[0]?.toLowerCase() === opts.username.toLowerCase() &&
+        parts[1]?.toLowerCase() === expectedDevice
+      : parts.length >= 3 && parts[1]?.toLowerCase() === expectedDevice;
+  if (hasUserDevicePrefix) {
     p = `/${parts.slice(2).join("/")}`;
   }
-  if (filename && !p.endsWith(`/${filename}`) && p !== `/${filename}`) {
+  if (filename) {
     p = `${p === "/" ? "" : p}/${filename}`;
   }
   p = p.replace(/\/+/g, "/");
-  return p.startsWith("/") ? p : `/${p}`;
+  return withDevicePrefix(p.startsWith("/") ? p : `/${p}`, opts?.devicePrefix);
 }
 
-function mapListstreamFile(raw: Record<string, unknown>): JfsEntry {
+function mapListstreamFile(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry {
   const filename = text(raw.filename) ?? attr(raw, "name") ?? "unknown";
   const folder = text(raw.path) ?? "";
-  const path = toAgentPath(folder, filename);
+  const path = toAgentPath(folder, filename, opts);
   return {
     kind: "file",
     name: filename,
@@ -146,30 +206,31 @@ function mapListstreamFile(raw: Record<string, unknown>): JfsEntry {
     size: numberish(text(raw.size)),
     md5: text(raw.md5),
     mime: text(raw.mime),
-    modified: text(raw.modified),
-    created: text(raw.created),
+    modified: normalizeJfsTimestamp(text(raw.modified)),
+    created: normalizeJfsTimestamp(text(raw.created)),
     state: text(raw.state),
     uuid: attr(raw, "uuid"),
     deleted: attr(raw, "deleted") != null,
   };
 }
 
-function mapListstreamFolder(raw: Record<string, unknown>): JfsEntry {
+function mapListstreamFolder(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry {
   const name = text(raw.name) ?? attr(raw, "name") ?? "folder";
   const folder = text(raw.path) ?? "";
   return {
     kind: "folder",
     name,
-    path: toAgentPath(folder, name),
+    path: toAgentPath(folder, name, opts),
     deleted: attr(raw, "deleted") != null,
   };
 }
 
 /**
  * Parse rclone-style `?mode=liststream` XML (concatenated `<file>`/`<folder>`
- * elements, optionally wrapped). Paths are mount-relative (`/Archive/...`).
+ * elements, optionally wrapped). Paths are mount-relative (`/Archive/...`) or
+ * device-prefixed (`/@Device/Backup/...`) for non-default devices.
  */
-export function parseListstreamXml(xmlText: string): JfsEntry[] {
+export function parseListstreamXml(xmlText: string, opts?: ParsePathOptions): JfsEntry[] {
   const stripped = xmlText.replace(/^\uFEFF/, "").trim();
   if (!stripped) return [];
   const inner = stripped.replace(/^<\?xml[^?]*\?>/i, "").trim();
@@ -180,8 +241,8 @@ export function parseListstreamXml(xmlText: string): JfsEntry[] {
   const root = (data.liststream ?? data) as Record<string, unknown>;
   throwIfJfsError(root);
 
-  const files = asArray(root.file).map((item) => mapListstreamFile(item as Record<string, unknown>));
-  const folders = asArray(root.folder).map((item) => mapListstreamFolder(item as Record<string, unknown>));
+  const files = asArray(root.file).map((item) => mapListstreamFile(item as Record<string, unknown>, opts));
+  const folders = asArray(root.folder).map((item) => mapListstreamFolder(item as Record<string, unknown>, opts));
   return [...folders, ...files];
 }
 
@@ -224,29 +285,73 @@ export function parseMountPoints(xmlText: string): string[] {
   return mounts;
 }
 
+export function parseUserDevices(xmlText: string): JfsUserInfo {
+  const data = parser.parse(xmlText) as Record<string, unknown>;
+  throwIfJfsError(data);
+
+  const root = (data.user ?? data.drive ?? data) as Record<string, unknown>;
+  const rawDevices = asArray((root.devices as { device?: unknown } | undefined)?.device);
+
+  const devices: JfsDevice[] = [];
+  for (const item of rawDevices) {
+    const dev = item as Record<string, unknown>;
+    const name = text(dev.name) ?? attr(dev, "name");
+    if (!name) continue;
+    const points = asArray((dev.mountPoints as { mountPoint?: unknown } | undefined)?.mountPoint)
+      .map((mp) => {
+        const m = mp as Record<string, unknown>;
+        const mName = attr(m, "name") ?? text(m.name);
+        return mName ? (mName.startsWith("/") ? mName : `/${mName}`) : undefined;
+      })
+      .filter((v): v is string => Boolean(v));
+    devices.push({
+      name,
+      displayName: text(dev.display_name) ?? attr(dev, "display_name"),
+      type: text(dev.type) ?? attr(dev, "type"),
+      size: numberish(text(dev.size)),
+      modified: normalizeJfsTimestamp(text(dev.modified)),
+      mountPoints: points.length ? points : undefined,
+    });
+  }
+
+  return {
+    username: text(root.username) ?? attr(root, "username"),
+    capacity: numberish(text(root.capacity)),
+    usage: numberish(text(root.usage)),
+    devices,
+  };
+}
+
 function numberish(value: string | undefined): number | undefined {
   if (value == null) return undefined;
   const n = Number(value);
   return Number.isFinite(n) ? n : undefined;
 }
 
-export function parseJfsXml(xmlText: string): JfsNode {
+export function parseJfsXml(xmlText: string, opts?: { devicePrefix?: string }): JfsNode {
   const data = parser.parse(xmlText) as Record<string, unknown>;
   throwIfJfsError(data);
 
   if (data.file && !data.folder && !data.mountPoint) {
     const fileNode = data.file as Record<string, unknown>;
-    return mapFile(fileNode, stripUserDevice(text(fileNode.path) ?? ""));
+    return mapFile(fileNode, stripUserDevice(text(fileNode.path) ?? "", opts?.devicePrefix), opts?.devicePrefix, true);
   }
 
+  const isMountPoint = Boolean(data.mountPoint && !data.folder);
   const root = (data.mountPoint ?? data.folder) as Record<string, unknown> | undefined;
   if (!root) {
     throw new Error("Unexpected JFS XML (neither file, folder, nor mountPoint)");
   }
 
   const name = attr(root, "name") ?? text(root.name) ?? "root";
-  const folderPath = stripUserDevice(text(root.path) ?? "") || `/${name}`;
-  const selfPath = folderPath.endsWith(`/${name}`) || folderPath === `/${name}` ? folderPath : `${folderPath === "/" ? "" : folderPath}/${name}`;
+  const rawParentPath = text(root.path);
+  const folderPath = rawParentPath
+    ? stripUserDevice(rawParentPath, opts?.devicePrefix)
+    : withDevicePrefix(`/${name}`, opts?.devicePrefix);
+  const selfPath =
+    !rawParentPath || (isMountPoint && (folderPath === withDevicePrefix(`/${name}`, opts?.devicePrefix) || folderPath === `/${name}`))
+      ? folderPath
+      : `${folderPath === "/" ? "" : folderPath}/${name}`.replace(/\/+/g, "/");
 
   const folders = asArray((root.folders as { folder?: unknown } | undefined)?.folder).map((item) => {
     const f = item as Record<string, unknown>;
@@ -260,7 +365,7 @@ export function parseJfsXml(xmlText: string): JfsNode {
   });
 
   const files = asArray((root.files as { file?: unknown } | undefined)?.file).map((item) =>
-    mapFile(item as Record<string, unknown>, selfPath),
+    mapFile(item as Record<string, unknown>, selfPath, opts?.devicePrefix, true),
   );
 
   return {

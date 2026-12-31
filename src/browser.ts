@@ -1,6 +1,7 @@
 import type { AppConfig } from "./config.js";
 import type { JottaClient } from "./jotta/client.js";
-import { assertAllowedPath } from "./jotta/paths.js";
+import { assertAllowedPath, fileUri } from "./jotta/paths.js";
+export { fileUri };
 import type { JfsEntry } from "./jotta/xml.js";
 import { readFilePayload } from "./read-file.js";
 
@@ -24,9 +25,6 @@ export type FilePreview = {
   mime?: string;
   truncated: boolean;
 };
-export function fileUri(path: string): string {
-  return `jotta://${path.split("/").map(encodeURIComponent).join("/")}`;
-}
 export class FileBrowser {
   constructor(
     private readonly client: Pick<
@@ -151,6 +149,8 @@ export class FileBrowser {
       return { entry, kind: "unsupported", truncated: false };
     const payload = await readFilePayload(this.client, this.config, path, {
       max_bytes: image ? this.config.limits.readMaxBytes : 64 * 1024,
+      extract_text: false,
+      thumbnail: false,
     });
     if (image && payload.truncated)
       return { entry, kind: "unsupported", truncated: true };
