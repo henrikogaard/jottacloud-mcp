@@ -11,6 +11,7 @@ export type AppConfig = {
   localStagingDir?: string;
   indexDir?: string;
   indexText?: boolean;
+  indexTokenizer?: "unicode61" | "trigram";
   ocrDir?: string;
   ocrLanguages?: string;
   cliPath?: string;
@@ -93,6 +94,7 @@ export function loadConfig(): AppConfig {
     localStagingDir: localRaw ? resolve(localRaw) : undefined,
     indexDir: process.env.JOTTACLOUD_INDEX_DIR?.trim() || undefined,
     indexText: truthy(process.env.JOTTACLOUD_INDEX_TEXT),
+    indexTokenizer: process.env.JOTTACLOUD_INDEX_TOKENIZER === "trigram" ? "trigram" : "unicode61",
     ocrDir: process.env.JOTTACLOUD_OCR_DIR?.trim() || undefined,
     ocrLanguages: process.env.JOTTACLOUD_OCR_LANGUAGES?.trim() || "eng",
     cliPath: process.env.JOTTACLOUD_CLI?.trim() || undefined,

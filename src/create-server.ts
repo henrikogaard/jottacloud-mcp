@@ -7,8 +7,11 @@ import { createHash } from "node:crypto";
 import * as z from "zod/v4";
 import { withFileLock } from "./auth/token-store.js";
 import type { AppConfig } from "./config.js";
+import { loginStatus } from "./login.js";
 import { operation } from "./operations.js";
 import { ok, fail, resultSchemas } from "./tool-results.js";
+import { registerCli } from "./jotta-cli.js";
+import { registerIndex } from "./local-index.js";
 import { registerFileHistory, shareInfo } from "./file-versions.js";
 import { readBatch } from "./batch.js";
 import { assertAllowedPath, fileUri, mapAgentPath, TRASH_ROOT } from "./jotta/paths.js";
@@ -111,13 +114,7 @@ export function registerReadAgentTools(
       },
       async () => {
         try {
-          if (await client.hasSession()) {
-            return ok({ loggedIn: true, username: client.getUsername(), source: "existing_session" });
-          }
-          return ok({
-            loggedIn: false,
-            setup: "On the server host, supply JOTTACLOUD_LOGIN_TOKEN privately to node dist/index.js --login once. Keep the token out of chat and MCP forms.",
-          });
+          return ok(await loginStatus(client));
         } catch {
           return fail("Unable to check the local session. Verify the token store and run the one-time CLI setup.");
         }
@@ -782,6 +779,8 @@ export function registerWriteAgentTools(
 export function registerTools(server: McpServer, client: JottaClient, config: AppConfig): void {
   registerReadAgentTools(server, client, config);
   registerFileHistory(server, client, config);
+  registerIndex(server, client, config);
+  registerCli(server, config);
   if (config.readOnly) return;
   registerWriteAgentTools(server, client, config);
 }

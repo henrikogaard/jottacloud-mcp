@@ -13,10 +13,13 @@ export function operation(ctx: ServerContext, disconnect?: AbortSignal): Operati
   return {
     signal: disconnect ? AbortSignal.any([signal, disconnect]) : signal,
     // The HTTP endpoint uses a single JSON response, with no notification stream.
-    progress: progressToken === undefined || disconnect ? undefined : async (progress, total) => {
-      signal.throwIfAborted();
-      await ctx.mcpReq.notify({ method: "notifications/progress", params: { progressToken, progress, total } });
-    },
+    progress:
+      progressToken === undefined || disconnect
+        ? undefined
+        : async (progress, total) => {
+            signal.throwIfAborted();
+            await ctx.mcpReq.notify({ method: "notifications/progress", params: { progressToken, progress, total } });
+          },
   };
 }
 

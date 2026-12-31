@@ -377,6 +377,7 @@ export async function readFilePayload(
 
   const { bytes, mime } = await client.readBytes(path, { start, end }, extra, readLimit, opts.signal);
   const actualSize = knownSize ?? start + bytes.length;
+  const windowMetadata = { ...base, sourceBytes: bytes.length };
   const rawEnd = start + bytes.length;
   const hasMoreAtEnd = knownSize !== undefined ? rawEnd < knownSize : bytes.length >= end - start + 1;
 
@@ -390,7 +391,7 @@ export async function readFilePayload(
     }
     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     return {
-      ...base,
+      ...windowMetadata,
       size: actualSize,
       mime: info.mime ?? mime,
       truncated: start > 0 || hasMoreAtEnd,
@@ -423,7 +424,7 @@ export async function readFilePayload(
           : undefined;
     const truncated = start > 0 || nextOffset !== undefined;
     return {
-      ...base,
+      ...windowMetadata,
       size: actualSize,
       mime: info.mime ?? mime,
       truncated,
@@ -437,7 +438,7 @@ export async function readFilePayload(
 
   const nextOffset = hasMoreAtEnd ? rawEnd : undefined;
   return {
-    ...base,
+    ...windowMetadata,
     size: actualSize,
     mime: info.mime ?? mime,
     truncated: start > 0 || nextOffset !== undefined,

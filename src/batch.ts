@@ -25,11 +25,14 @@ export async function readBatch(
     }
     try {
       const file = await readFilePayload(client, config, path, {
-        max_bytes: Math.min(remaining, perFile), extract_text: args.extract_text, thumbnail: false, signal: op.signal,
+        max_bytes: Math.min(remaining, perFile),
+        extract_text: args.extract_text,
+        thumbnail: false,
+        signal: op.signal,
       });
       const used = Buffer.byteLength(file.content, file.encoding);
       totalSourceBytes += file.sourceBytes ?? used;
-      if (file.encoding === "base64" && file.truncated && remaining < perFile) {
+      if (file.encoding === "base64" && file.truncated) {
         files.push({ path, error: "Skipped: binary file exceeds remaining batch budget" });
       } else if (used > remaining) {
         files.push({ path, error: "Skipped: decoded content exceeds remaining batch budget" });
@@ -39,7 +42,10 @@ export async function readBatch(
       }
     } catch (err) {
       op.signal?.throwIfAborted();
-      files.push({ path, error: sanitize ? "Unable to read this file." : err instanceof Error ? err.message : String(err) });
+      files.push({
+        path,
+        error: sanitize ? "Unable to read this file." : err instanceof Error ? err.message : String(err),
+      });
     }
     await op.progress?.(files.length, args.paths.length);
   }
