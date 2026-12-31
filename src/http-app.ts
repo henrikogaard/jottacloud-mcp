@@ -9,7 +9,7 @@ import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middlew
 import { McpServer } from "@modelcontextprotocol/server";
 import { PrivateOAuth } from "./auth/private-oauth.js";
 import { registerBrowser } from "./browser-tools.js";
-import { buildServerInstructions, registerReadAgentTools, registerResources } from "./create-server.js";
+import { buildServerInstructions, registerReadAgentTools, registerResources, SERVER_VERSION } from "./create-server.js";
 import type { JottaClient } from "./jotta/client.js";
 import type { AppConfig } from "./config.js";
 export function createHttpApp(
@@ -82,7 +82,7 @@ export function createHttpApp(
         ...config, readOnly: true, localStagingDir: undefined, ocrDir: undefined, indexDir: undefined, cliPath: undefined,
       };
       const server = new McpServer(
-        { name: "jottacloud-browser", version: "0.1.1" },
+        { name: "jottacloud-browser", version: SERVER_VERSION },
         {
           instructions: roConfig.httpAgentTools
             ? buildServerInstructions(roConfig)
