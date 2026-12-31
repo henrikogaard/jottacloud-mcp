@@ -1024,11 +1024,13 @@ export function buildServerInstructions(config: AppConfig): string {
   ].join(" ");
 }
 
+export const SERVER_VERSION = "0.2.0";
+
 export function createJottaMcpServer(client: JottaClient, config: AppConfig): McpServer {
   const server = new McpServer(
     {
       name: "jottacloud-mcp",
-      version: "0.1.1",
+      version: SERVER_VERSION,
     },
     {
       instructions: buildServerInstructions(config),

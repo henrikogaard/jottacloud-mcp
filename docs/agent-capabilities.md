@@ -2,7 +2,7 @@
 
 [Setup](../README.md#setup) · [Search coverage](#how-to-interpret-a-search) · [Read limits](#reading-files) · [Editing and recovery](#editing-and-recovery) · [Research](../research/05-full-jottacloud-capabilities.md)
 
-This guide covers the source build. The JSON examples are the `params` objects for MCP `tools/call`. Substitute a path under a root returned by `list_roots`. The examples use fictional data. The agent tools return `structuredContent` and legacy JSON text. Use one representation, check `isError` first and inspect all content blocks for images or resource links.
+This guide covers version 0.2.0 from npm and the corresponding source build. The JSON examples are the `params` objects for MCP `tools/call`. Substitute a path under a root returned by `list_roots`. The examples use fictional data. The agent tools return `structuredContent` and legacy JSON text. Use one representation, check `isError` first and inspect all content blocks for images or resource links.
 
 ## Which tools are available
 

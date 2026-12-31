@@ -19,13 +19,19 @@ Give an [MCP](https://modelcontextprotocol.io) agent access to selected [Jottacl
 | “Search the same 500 notes every week.” | Opt into `index_directory` and `search_index` to reuse unchanged content in a private SQLite index. |
 | “Check backup status or browse an album.” | The optional local CLI tools read selected status counters or list permitted photo paths. |
 
-**Use the source build for these capabilities.** The [published npm 0.1.1 package](https://www.npmjs.com/package/@henrikogard/jottacloud-mcp/v/0.1.1) predates the agent tools from [PR #8](https://github.com/henrikogaard/jottacloud-mcp/pull/8) and the enhancements here. The source still reports that version. Check `tools/list` for `list_file_versions` and the `cursor` input on `search_content`. The default local server registers 18 tools including four browser tools. Enabling all local options and cloud writes brings the total to 33.
+**Version 0.2.0** adds file history, resumable content searches and optional local tools. The default local server registers 18 tools including four browser tools. Enabling all local options and cloud writes brings the total to 33.
 
 ## Setup
 
-### 1. Build from a checkout
+### 1. Install from npm or build from a checkout
 
-Use Node 22.20+ on the 22.x line or Node 24.12+ for the source build. These versions satisfy the [locked dependencies](https://github.com/henrikogaard/jottacloud-mcp/blob/main/package-lock.json). The standalone bundle targets Node 20 syntax.
+Use Node 22.20+ on the 22.x line or Node 24.12+. Install the [npm package](https://www.npmjs.com/package/@henrikogard/jottacloud-mcp) on the machine that runs your MCP host.
+
+```sh
+npm install --global @henrikogard/jottacloud-mcp@0.2.0
+```
+
+To build from source instead, run these commands in the checkout.
 
 ```sh
 npm ci
@@ -37,16 +43,18 @@ npm run build
 Generate a [personal login token](https://www.jottacloud.com/web/secure) as described in [Jottacloud's CLI guide](https://docs.jottacloud.com/en/articles/1437248-login-and-basic-use-with-jottacloud-cli). Have your secret manager supply `JOTTACLOUD_LOGIN_TOKEN` to the following command only. Keep the value out of chat, MCP arguments, shell history and configuration files.
 
 ```sh
-node dist/index.js --login
+jottacloud-mcp --login
 ```
+
+For a source build, use `node dist/index.js --login`.
 
 The command exchanges the one-time token and saves the session. Start the server under the same user with the same `JOTTACLOUD_TOKEN_STORE`. You can also inject the bootstrap variable into the first server process and remove it after sign-in.
 
 ### 3. Connect an MCP host
 
-For T3 Code or another stdio host, register `node` as the command and the absolute path to `dist/index.js` as its single argument. Use a stable checkout on the machine that runs the host. The host starts the server. No local web service is required.
+For T3 Code or another stdio host, register `jottacloud-mcp` as the command with no arguments. If the host cannot find it, use the absolute path returned by `command -v jottacloud-mcp`. The host starts the server. No local web service is required.
 
-Use the JSON below with hosts that read `mcpServers`. Replace the example path with the absolute path to your build.
+For a source build, use `node` as the command and the absolute path to `dist/index.js` as its single argument. The examples below use the npm installation.
 
 - [Claude Desktop](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers) on macOS uses `~/Library/Application Support/Claude/claude_desktop_config.json`.
 - [Claude Code](https://code.claude.com/docs/en/mcp) supports `.mcp.json` in a project and `~/.claude.json` for user settings.
@@ -56,8 +64,8 @@ Use the JSON below with hosts that read `mcpServers`. Replace the example path w
 {
   "mcpServers": {
     "jottacloud": {
-      "command": "node",
-      "args": ["/absolute/path/to/jottacloud-mcp/dist/index.js"],
+      "command": "jottacloud-mcp",
+      "args": [],
       "env": {
         "JOTTACLOUD_ROOTS": "/Archive",
         "JOTTACLOUD_READ_ONLY": "1"
@@ -71,8 +79,8 @@ For [Codex](https://developers.openai.com/codex/mcp/), put the equivalent TOML i
 
 ```toml
 [mcp_servers.jottacloud]
-command = "node"
-args = ["/absolute/path/to/jottacloud-mcp/dist/index.js"]
+command = "jottacloud-mcp"
+args = []
 
 [mcp_servers.jottacloud.env]
 JOTTACLOUD_ROOTS = "/Archive"

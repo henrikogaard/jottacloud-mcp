@@ -12,6 +12,7 @@ import { loadConfig } from "../src/config.ts";
 import { JottaClient } from "../src/jotta/client.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
 const dir = await mkdtemp(join(tmpdir(), "jotta-package-"));
 const npm = (cwd, args) =>
   execFileSync(process.execPath, [process.env.npm_execpath, ...args], {
@@ -23,6 +24,7 @@ const npm = (cwd, args) =>
 const client = () => new Client({ name: "package-check", version: "1" });
 
 async function inspect(mcp) {
+  assert.equal(mcp.getServerVersion()?.version, version, "MCP version must match package.json");
   const tools = (await mcp.listTools()).tools;
   const browser = await mcp.readResource({ uri: "ui://jottacloud/browser.html" });
   assert.ok(browser.contents[0]?.text?.includes("<html"));
