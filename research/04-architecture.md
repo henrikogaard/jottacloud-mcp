@@ -1,5 +1,7 @@
 # Jottacloud MCP — Architecture Recommendation
 
+> This is the original design proposal. The [current architecture](../README.md#architecture) includes a private HTTP service. See the [tool reference](../docs/agent-capabilities.md) for today's permissions and limits.
+
 ## Verdict
 
 Build **jottacloud-mcp v1** as a **TypeScript stdio MCP server** (`@modelcontextprotocol/server` SDK v2) that authenticates via the **jottacli personal-login-token → OIDC password grant** flow, talks to **JFS (XML)** for list/read/mkdir/delete/move and **files/v1 (JSON)** for uploads, and exposes a **small annotated tool set** (~9 tools). Ship as an `npx`-able package. Cursor/Claude/Codex spawn it locally; **Grok Bot** runs the same `npx` command on its cloud computer. No public HTTP MCP in v1.
@@ -81,27 +83,7 @@ Do **not** accept tokens as tool arguments. Do **not** log tokens or Authorizati
 
 ## Client config
 
-Full per-client locations, remote variants, and approval notes: **[research/03-client-integration.md](./03-client-integration.md)**. Prefer **stdio + env credentials** for personal use; do not commit secrets.
-
-**Canonical stdio example** (Claude Desktop / Cursor-shaped JSON; adapt Codex TOML per doc 03):
-
-```json
-{
-  "mcpServers": {
-    "jottacloud": {
-      "command": "npx",
-      "args": ["-y", "@henrikogard/jottacloud-mcp"],
-      "env": {
-        "JOTTACLOUD_LOGIN_TOKEN": "your-personal-login-token",
-        "JOTTACLOUD_ROOTS": "/Archive",
-        "JOTTACLOUD_READ_ONLY": "0"
-      }
-    }
-  }
-}
-```
-
-After first successful login, hosts can drop `JOTTACLOUD_LOGIN_TOKEN` if the token store is populated. For shareable project configs, use env placeholders (`${JOTTACLOUD_LOGIN_TOKEN}` / `${env:…}` / Codex `env_vars`) as documented in 03.
+Use the [read-only JSON and TOML examples](../README.md#setup) after a one-time local sign-in. Keep the personal login token out of the client configuration. The [client survey](03-client-integration.md) records the original transport options.
 
 ## Security defaults
 

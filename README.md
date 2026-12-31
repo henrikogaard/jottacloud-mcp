@@ -1,132 +1,63 @@
 # jottacloud-mcp
 
-This guide describes the source checkout. The published `@henrikogard/jottacloud-mcp` package may have a different tool set.
+Give an [MCP](https://modelcontextprotocol.io) agent access to selected [Jottacloud](https://www.jottacloud.com) folders. It can search inside documents, read specific pages or lines, compare files and cite the originals. **The default is read-only cloud access under `/Archive`.** Local transfers and cloud writes are separate opt-ins.
 
-Stdio [MCP](https://modelcontextprotocol.io) server so **Cursor**, **Grok Bot**, **Claude**, and **Codex** can read (and optionally write) [Jottacloud](https://www.jottacloud.com) files.
+[Agent tools and examples](docs/agent-capabilities.md) · [ChatGPT and plugins](docs/chatgpt-integration.md) · [Research and next steps](research/05-full-jottacloud-capabilities.md)
 
-It is a local process: Cursor/Claude/Codex spawn it on your machine; Grok Bot runs the same `npx` command on its cloud VM. The default transport remains stdio. An optional **private, read-only HTTP service** and MCP Apps file browser are available from this source checkout; see [the ChatGPT integration guide](docs/chatgpt-integration.md). No service has been deployed by this change.
+## What you can ask an agent
 
-Jottacloud has no third-party OAuth app. Login is the same **personal login token** as `jotta-cli` / rclone.
-
-**Author:** Henrik Øgård · **License:** [MIT](./LICENSE)
-
-## Architecture
-
-The server is a thin MCP adapter in front of Jottacloud’s unofficial JFS (XML) and `files/v1` (JSON) APIs. Hosts never talk to Jottacloud directly.
-
-```mermaid
-flowchart LR
-  subgraph hosts [MCP hosts]
-    Cursor
-    GrokBot["Grok Bot VM"]
-    Claude
-    Codex
-  end
-
-  subgraph mcp [jottacloud-mcp stdio]
-    Tools["Tools"]
-    Resources["jotta:/// resources"]
-    Client["JottaClient"]
-    Store["tokens.json 0600"]
-  end
-
-  subgraph jotta [Jottacloud]
-    OIDC["id.jottacloud.com OIDC"]
-    JFS["jfs.jottacloud.com XML"]
-    API["api.jottacloud.com JSON"]
-  end
-
-  Cursor -->|stdin / stdout| Tools
-  GrokBot --> Tools
-  Claude --> Tools
-  Codex --> Tools
-  Tools --> Client
-  Resources --> Client
-  Client --> Store
-  Client --> OIDC
-  Client --> JFS
-  Client --> API
-```
-
-### Auth
-
-The personal login token from [jottacloud.com/web/secure](https://www.jottacloud.com/web/secure) is a one-shot base64url JSON blob (`username`, `auth_token`, `well_known_link`). The server exchanges it for access + refresh tokens and stores only those.
-
-```mermaid
-sequenceDiagram
-  participant User
-  participant Host as MCP host
-  participant MCP as jottacloud-mcp
-  participant OIDC as Jottacloud OIDC
-  participant JFS as JFS / files v1
-
-  User->>User: Create token at /web/secure
-  Note over User,Host: Prefer elicitation or env — not chat
-  User->>Host: login tool / JOTTACLOUD_LOGIN_TOKEN
-  Host->>MCP: stdio tools/call login
-  MCP->>OIDC: password grant client_id=jottacli
-  OIDC-->>MCP: access_token + refresh_token
-  MCP->>MCP: write ~/.config/jottacloud-mcp/tokens.json
-  MCP->>JFS: Bearer access_token
-  JFS-->>MCP: XML / JSON
-  MCP-->>Host: tool / resource result
-```
-
-Use the `login` tool (host elicitation) or `JOTTACLOUD_LOGIN_TOKEN`. Do not paste the token into chat transcripts.
-
-### Path sandbox
-
-Agent paths are mount-relative. They never include your Jottacloud username.
-
-```mermaid
-flowchart TD
-  In["/Archive/docs/note.md"] --> Norm["Normalize: reject .. and relatives"]
-  Norm --> Roots["Must sit under JOTTACLOUD_ROOTS<br/>default /Archive"]
-  Roots --> Map["JFS: /{user}/Jotta/Archive/docs/note.md<br/>allocate: /jfs/Jotta/Archive/docs/note.md"]
-  Map --> Caps["Size caps + read-only default"]
-```
-
-| Agent path | JFS URL |
+| Example request | How the agent can do it |
 | --- | --- |
-| `/Archive/docs/note.md` | `https://jfs.jottacloud.com/jfs/{user}/Jotta/Archive/docs/note.md` |
-| `jotta:///Archive/docs/note.md` | Same file, via MCP resources |
+| “Map my project folders two levels deep.” | `directory_tree` can omit files and exclude patterns. `list_directory` sorts and pages through one folder. |
+| “Find the newest PDFs in the 2026 invoices folder.” | `search_files` combines path terms, globs, dates, size, extension and MIME filters. |
+| “Which notes mention the renewal date? Show the surrounding lines.” | `search_content` scans a bounded set of text files. Set `include_documents` to search extracted document text too. |
+| “Compare page 3 of two reports and cite both files.” | `read_file` selects PDF pages or PowerPoint slides. `read_multiple_files` reads up to 20 files together when no page selection is needed. |
+| “Read the Budget sheet and show the receipt image.” | `read_file` extracts spreadsheet text and returns supported images as native MCP image blocks, with a thumbnail fallback. |
+| “Preview a correction in this Markdown file.” | With writes enabled, `edit_file` supports `dry_run` previews and a remote checksum check before saving. |
 
-`/Trash` is **not** a default root. `list_trash` / `restore_file` use it explicitly so search and listing do not dump trash into ordinary results. Add Sync with `JOTTACLOUD_ROOTS=/Archive,/Sync`.
+**Use the source build for these capabilities.** The [npm package at 0.1.1](https://www.npmjs.com/package/@henrikogard/jottacloud-mcp/v/0.1.1) predates seven tools added in [PR #8](https://github.com/henrikogaard/jottacloud-mcp/pull/8). The source still reports that version. Check `tools/list` on a local stdio connection to see what is installed.
+
+- A current read-only build includes `get_account_info`, `directory_tree`, `search_content` and `read_multiple_files`.
+- The other three additions are `edit_file`, `download_to_local` and `upload_from_local`. They appear only with the corresponding permissions enabled.
 
 ## Setup
 
-```bash
-npm install
+### 1. Build from a checkout
+
+Use Node 22.20+ on the 22.x line or Node 24.12+ for the source build. These versions satisfy the [locked dependencies](package-lock.json). The standalone bundle targets Node 20 syntax.
+
+```sh
+npm ci
 npm run build
 ```
 
-Use Node 22.13+ to build from source. The standalone server targets Node 20.19+.
+### 2. Sign in once on the machine running the server
 
-1. Create a personal login token at [https://www.jottacloud.com/web/secure](https://www.jottacloud.com/web/secure).
-2. Either leave it in `JOTTACLOUD_LOGIN_TOKEN` for the first MCP start, call the `login` tool, or exchange it once:
+Generate a [personal login token](https://www.jottacloud.com/web/secure) as described in [Jottacloud's CLI guide](https://docs.jottacloud.com/en/articles/1437248-login-and-basic-use-with-jottacloud-cli). Have your secret manager supply `JOTTACLOUD_LOGIN_TOKEN` to the following command only. Keep the value out of chat, MCP arguments, shell history and configuration files.
 
-```bash
-JOTTACLOUD_LOGIN_TOKEN='…' node dist/index.js --login
+```sh
+node dist/index.js --login
 ```
 
-Refresh tokens are stored at `~/.config/jottacloud-mcp/tokens.json` (`0600`). Do not share that file across unrelated machines. Local multi-process access coordinates refresh rotation with a lock and adopts tokens refreshed by sibling processes, though using separate stores per independent host/service is still recommended.
+The command exchanges the one-time token and saves the session. Start the server under the same user with the same `JOTTACLOUD_TOKEN_STORE`. You can also inject the bootstrap variable into the first server process and remove it after sign-in.
 
-The personal login token is **one-shot**. After a successful exchange, the store is enough.
+### 3. Connect an MCP host
 
-Default is **read-only**. Set `JOTTACLOUD_READ_ONLY=0` to enable write/mkdir/copy/move/delete/share.
+For T3 Code or another stdio host, register `node` as the command and the absolute path to `dist/index.js` as its single argument. Use a stable checkout on the machine that runs the host. The host starts the server. No local web service is required.
 
-## Cursor
+Use the JSON below with hosts that read `mcpServers`. Replace the example path with the absolute path to your build.
 
-Desktop Cursor: `~/.cursor/mcp.json` (or project `.cursor/mcp.json`):
+- [Claude Desktop](https://modelcontextprotocol.io/docs/2026-07-28/develop/connect-local-servers) on macOS uses `~/Library/Application Support/Claude/claude_desktop_config.json`.
+- [Claude Code](https://code.claude.com/docs/en/mcp) supports `.mcp.json` in a project and `~/.claude.json` for user settings.
+- [Cursor and Grok Build](https://docs.grok.com/build/agents-window/mcp) support `.cursor/mcp.json` in a project and `~/.cursor/mcp.json` for the local user. Hosted cloud agents use the servers configured in the web app.
 
 ```json
 {
   "mcpServers": {
     "jottacloud": {
-      "command": "npx",
-      "args": ["-y", "@henrikogard/jottacloud-mcp"],
+      "command": "node",
+      "args": ["/absolute/path/to/jottacloud-mcp/dist/index.js"],
       "env": {
-        "JOTTACLOUD_LOGIN_TOKEN": "paste-from-web-secure",
         "JOTTACLOUD_ROOTS": "/Archive",
         "JOTTACLOUD_READ_ONLY": "1"
       }
@@ -135,148 +66,108 @@ Desktop Cursor: `~/.cursor/mcp.json` (or project `.cursor/mcp.json`):
 }
 ```
 
-After `--login` you can omit `JOTTACLOUD_LOGIN_TOKEN`.
-
-**Cursor Cloud Agents** do not read `~/.cursor/mcp.json`. Add the server in the MCP dropdown at [cursor.com/agents](https://cursor.com/agents).
-
-## Grok Bot
-
-Grok Bot cannot use your laptop’s `mcp.json`. Ask the bot in chat (say **custom server**):
-
-> Add a custom MCP server called jottacloud that runs: npx -y @henrikogard/jottacloud-mcp
-> Set env JOTTACLOUD_LOGIN_TOKEN to my personal login token, JOTTACLOUD_READ_ONLY=1, and JOTTACLOUD_ROOTS=/Archive.
-
-Until publish, use a built path the bot can run, or `npx` from npm once published. Put the token on the **server env**, not in later chat.
-
-On Grok’s cloud computer the token store is that VM’s home dir. For the durable workspace:
-
-`JOTTACLOUD_TOKEN_STORE=/workspace/jottacloud-mcp-tokens.json`
-
-Attach with `@jottacloud` in chat.
-
-This is **not** grok.com → Connectors (that path needs a public HTTPS MCP).
-
-## Claude and Codex
-
-Claude Desktop: `~/Library/Application Support/Claude/claude_desktop_config.json` (same `mcpServers` JSON as Cursor). Fully quit Claude after edits.
-
-Claude Code: `.mcp.json` or `~/.claude.json`.
-
-Codex (`~/.codex/config.toml`):
+For [Codex](https://developers.openai.com/codex/mcp/), put the equivalent TOML in `~/.codex/config.toml` or the project's `.codex/config.toml`.
 
 ```toml
 [mcp_servers.jottacloud]
-command = "npx"
-args = ["-y", "@henrikogard/jottacloud-mcp"]
+command = "node"
+args = ["/absolute/path/to/jottacloud-mcp/dist/index.js"]
 
 [mcp_servers.jottacloud.env]
-JOTTACLOUD_LOGIN_TOKEN = "paste-from-web-secure"
 JOTTACLOUD_ROOTS = "/Archive"
 JOTTACLOUD_READ_ONLY = "1"
 ```
 
-## Environment
+For a remote agent, check which machine runs the configured command. Use the same command and environment on that machine. For a host without a checkout, the build produces `dist/stdio.bundle.mjs` for tools-only use with Node. For the visual browser keep the sibling `ui/index.html` in the same relative layout or use a [plugin package](docs/chatgpt-integration.md#local-plugin-installation). Provision a separate session on each host.
 
-| Variable | Role |
-| --- | --- |
-| `JOTTACLOUD_LOGIN_TOKEN` | One-shot personal login token (bootstrap) |
-| `JOTTACLOUD_TOKEN_STORE` | Override token file path |
-| `HTTPS_PROXY` | Send every request through this proxy (for hosts that confine the server to one) |
-| `JOTTACLOUD_ROOTS` | Allowed path prefixes (default `/Archive`; add `/Sync` or other devices via `/@DeviceName/Mount`) |
-| `JOTTACLOUD_READ_ONLY` | `1` (default) omits write tools; `0` enables them |
-| `JOTTACLOUD_DEVICE` / `JOTTACLOUD_MOUNT` | Defaults `Jotta` / `Archive` |
-| `JOTTACLOUD_LOCAL_DIR` | Optional sandboxed local directory to enable `download_to_local` (and `upload_from_local` when writable) |
-| `JOTTACLOUD_LOCAL_MAX_BYTES` | Max bytes per local staging transfer (default `104857600`, 100 MB) |
-| `JOTTACLOUD_CACHE_TTL_MS` | Short-TTL in-memory `liststream` cache in ms (default `60000`; `0` disables) |
-| `JOTTACLOUD_HTTP_AGENT_TOOLS` | `1` exposes read-only agent tools & `jotta:///` resources on HTTP `/mcp` alongside the UI browser (default `0`, UI-only) |
-| `JOTTACLOUD_LIVE_TEST` | `1` enables the read-only live smoke test (off in CI) |
-| `JOTTACLOUD_LIVE_LOGIN_FILE` | Optional path to a file containing a fresh personal login token. Only the live test uses it, keeping the resulting session in memory. |
+### 4. Check access
+
+Ask the agent to call `list_roots`, then `list_directory` on one returned root. The first shows the configured policy even when signed out. The second checks authenticated access. If a tool is missing, check the [connection matrix](docs/agent-capabilities.md#which-tools-are-available) and the host's launch command.
 
 ## Tools and resources
 
-### Stdio read tools
+| Connection | Available by default | Optional |
+| --- | --- | --- |
+| Local stdio | Agent reads, folder browser, account details, trash listing, resource links and prompts | Cloud writes, public links and local transfers |
+| Bundled Claude and OpenAI plugins | Stdio with cloud writes disabled | Roots and local staging inherited from the host |
+| Private HTTP `/mcp` | MCP Apps browser with name search and explicit selection | Read-only agent tools and `jotta:///` resources with `JOTTACLOUD_HTTP_AGENT_TOOLS=1` |
 
-| Tool | Role |
+The browser previews text and small raster images. Document extraction and content search run through the agent tools. See the [private HTTP guide](docs/chatgpt-integration.md) for consent, deployment requirements and host testing.
+
+- **Discovery.** `get_account_info` shows available storage and devices on stdio. `get_file_info` returns file metadata and a resource link. Prompts include `find_in_jottacloud`, `summarize_folder` and `recent_changes`.
+- **Reading.** Retrieve UTF-8 text by byte range or line, extract PDF, DOCX, XLSX, PPTX, ODT, ODS and ODP text, or use `download_to_local` for a larger file when staging is enabled. Image-only scans require OCR outside this server.
+- **Writes.** Enabling writes adds creation, targeted edits, copy, move, soft delete, restore and file sharing. `upload_from_local` additionally needs a staging directory.
+- **Coverage.** Content search starts with the 30 newest eligible files and caps a call at 100. Inspect `filesSkipped`, `truncated` and errors. Narrow the folder before treating an empty result as evidence. A cached listing saves the directory request, while file contents are read again.
+
+See the [complete tool reference](docs/agent-capabilities.md) for copyable requests, exact limits, how to continue a partial read and how to preview an edit.
+
+## Environment
+
+| Variable | Effect |
 | --- | --- |
-| `login` | Elicit / exchange a personal login token |
-| `list_roots` | Configured roots + discovered mounts |
-| `get_account_info` | Storage quota, linked devices, mounts, and active roots |
-| `list_directory` | Sorted folder listing with cursor pagination (excludes soft-deleted items by default) |
-| `directory_tree` | Bounded recursive tree view using cached `liststream` |
-| `get_file_info` | Metadata + `jotta:///` resource link without downloading content |
-| `search_files` | Cached `liststream` / walk search by path tokens, globs, extensions, MIME, size, or modified date with pagination |
-| `search_content` | Bounded grep across text/code/Markdown (and optionally PDF/Office) files under a folder |
-| `read_file` | UTF-8 text (`offset`/`head`/`tail` or `start_line`/`end_line`), PDF/DOCX/XLSX/PPTX/ODF text extraction (`start_page`/`end_page`/`sheet`), and native MCP image blocks with thumbnail fallback |
-| `read_multiple_files` | Batch read up to 20 files with shared byte budget and per-file error isolation |
-| `list_trash` | List `/Trash` without making it a general root |
-| `download_to_local` | *(when `JOTTACLOUD_LOCAL_DIR` is set)* Stream remote files to a sandboxed local staging directory with MD5 check |
+| `JOTTACLOUD_ROOTS` | Comma-separated allowed paths. Defaults to `/Archive`. For narrower access use e.g. `/Archive/Invoices,/Sync/Notes`. |
+| `JOTTACLOUD_DEVICE` | Default device for unqualified paths, initially `Jotta`. Use explicit roots such as `/@Laptop/Backup` for other devices. |
+| `JOTTACLOUD_READ_ONLY` | Defaults to `1`. Use `0` to register stdio cloud writes. HTTP always enforces read-only access. |
+| `JOTTACLOUD_LOCAL_DIR` | Optional local staging directory on the server host. Enables local downloads even when cloud access is read-only. |
+| `JOTTACLOUD_LOCAL_MAX_BYTES` | Per-transfer limit, initially `104857600` bytes (100 MiB). |
+| `JOTTACLOUD_CACHE_TTL_MS` | In-memory recursive listing cache, initially `60000` ms. Use `0` to disable storage of completed listings. |
+| `JOTTACLOUD_LOGIN_TOKEN` | One-time sign-in supplied privately during bootstrap. |
+| `JOTTACLOUD_TOKEN_STORE` | Session file override. Uses the user's configuration directory by default. |
+| `HTTPS_PROXY` | Proxy for outbound requests from the stdio entry point. |
+| `JOTTACLOUD_HTTP_AGENT_TOOLS` | Defaults to `0`. Enabling it expands what the private HTTP client can read and changes the consent policy. |
+| `JOTTACLOUD_LIVE_TEST` | Set to `1` only for the opt-in metadata test below. |
+| `JOTTACLOUD_LIVE_LOGIN_FILE` | Optional private file containing a fresh login token for that test. The test keeps the resulting session in memory. |
 
-**Read limits.** Text windows return up to 512 KiB. Resume at `nextOffset` and allow at least four bytes for a UTF-8 character. Line ranges scan up to 10 MiB from the beginning. If a line alone exceeds the response limit, `partialLine` and `nextOffset` indicate where to continue with a byte read. A truncated line count is a lower bound. Document extraction accepts inputs up to 10 MiB, with separate limits on expanded archives. Scanned pages need OCR.
+`JOTTACLOUD_MOUNT` is parsed for compatibility. Select the allowed paths and first search root with `JOTTACLOUD_ROOTS`. See [HTTP-specific configuration](docs/chatgpt-integration.md#private-http-service) for the origin, credentials and callbacks.
 
-**Content search.** The default per-file text limit is 256 KiB, adjustable to 1 MiB. For documents this limits extracted text. Check `filesSkipped`, `truncated` and per-file errors before concluding there are no matches. Literal searches cover long lines. Regex searches skip lines longer than 8,192 characters and report `regexLinesSkipped`.
+## Architecture
 
-### Stdio write tools
+```mermaid
+flowchart LR
+  Agent["Local MCP host"] -->|stdio| Tools["Agent tools and resources"]
+  Agent -->|stdio| Browser["File browser"]
+  Remote["Private HTTP client"] -->|OAuth| HTTP["Read-only /mcp"]
+  HTTP --> Browser
+  HTTP -. opt-in reads .-> Tools
+  Tools --> Client["JottaClient"]
+  Browser --> Client
+  Client --> Session["Local session store"]
+  Client --> Auth["Jottacloud sign-in"]
+  Client --> JFS["JFS XML, listings and file bytes"]
+  Client --> API["Account and upload APIs"]
+```
 
-Enable with `JOTTACLOUD_READ_ONLY=0`.
+### Auth
 
-| Tool | Role |
-| --- | --- |
-| `write_file` | Create or overwrite within the size limit, with optional `expected_md5` |
-| `edit_file` | Targeted find-and-replace on UTF-8 text files with `expected_md5` and `dry_run` diff preview |
-| `create_directory` | `mkDir`, parents as needed |
-| `copy_file` | `cp` / `cpDir` |
-| `move_file` | `mv` / `mvDir` |
-| `restore_file` | Move out of `/Trash` into an allowed root |
-| `delete_file` | Soft-delete to trash; requires `confirm=true` |
-| `create_share_link` / `revoke_share_link` | `enableShare` / `disableShare` |
-| `upload_from_local` | *(when `JOTTACLOUD_LOCAL_DIR` is set)* Stream local files up to Jottacloud with MD5 dedup and resume |
+The server exchanges the personal token for rotating credentials. The default store is `~/.config/jottacloud-mcp/tokens.json` on Unix unless `XDG_CONFIG_HOME` is set. Windows uses the `jottacloud-mcp` directory under `APPDATA` when available. Local processes sharing a store coordinate login, token refresh and writes. Use independent sessions for separate machines and services.
 
-**Concurrent edits.** Writers sharing a local token store take turns. `edit_file` verifies the original bytes and checks the remote checksum and size again before saving. Supply `expected_md5` to guard writes and uploads against stale content. JFS has no documented atomic conditional write, so another application can still change a file after the final check. A copy, move or restore with `overwrite=true` moves the destination to trash before the transfer. If the transfer fails, recovery may require restoring that item.
+### Path sandbox
 
-### Resources and prompts
-
-`jotta:///{+path}` (for example `jotta:///Archive/docs/note.md`) reads files (including extracted document text) and JSON directory listings, exposes configured roots via `resources/list`, and supports live path autocompletion. Built-in prompts: `find_in_jottacloud`, `summarize_folder`, and `recent_changes`.
-
-Paths look like `/Archive/docs/note.md` (or `/@DeviceName/Backup/docs/note.md` when configured in `JOTTACLOUD_ROOTS`).
-
-## File browser and plugin packages
-
-The same repo contains the server, React MCP App and shared `find-and-read` skill. `npm run build` generates a single-file UI plus standalone local plugin folders under `artifacts/plugins/claude` and `artifacts/plugins/openai`. The folders include a bundled Node server, the UI and skills; no npm install or unpublished package version is needed inside the installed plugin.
-
-The browser lists configured roots, paginates folders, searches file names, previews bounded text and small PNG/JPEG/GIF/WebP images, and lets the user explicitly add a selected file to conversation context. The UI has no PDF or Office preview, uploads, edits or native composer mentions. Stdio and opt-in HTTP agent tools can extract document text. A preview alone does not add the file bytes to model context. Existing tools-only stdio use remains available.
-
-See [ChatGPT setup and verification boundaries](docs/chatgpt-integration.md) for private OAuth, deployment prerequisites and local plugin testing.
+Use mount-relative paths such as `/Archive/docs/note.md`. A citation can use `jotta:///Archive/docs/note.md` without a public share. The server normalizes the path and checks the result against the allowed roots. `list_trash` and `restore_file` use a separate `/Trash` path on stdio. Account discovery and trash listings can reveal metadata beyond the selected file roots.
 
 ## Development
 
-```bash
+```sh
 npm run typecheck
 npm run build
 npm test
 npm run test:ui
 ```
 
-The UI tests use a synthetic MCP Apps host (`web/qa.html`) that is not included in the production bundle. The HTTP test exercises OAuth and MCP over localhost with synthetic files and never uses real account credentials.
+The browser tests require Playwright Chromium. See [local testing](docs/chatgpt-integration.md#run-locally). The regular suite uses synthetic data by default. `npm run inspect` starts MCP Inspector for manual checks.
 
-The opt-in live smoke test authenticates and checks mounts, a folder listing, search and a shallow directory tree under the first configured root. It reads metadata only. It reports whether search used `liststream` or a bounded walk. The default login uses the configured token store and can refresh it. To isolate a one-time sign-in, set `JOTTACLOUD_LIVE_LOGIN_FILE` to a private file supplied by your secret manager. This consumes the login token without saving a session.
+The optional live smoke test checks sign-in, mounts, a listing, search and a shallow directory tree under the first configured root. It reads metadata only. The normal session store may refresh. Use `JOTTACLOUD_LIVE_LOGIN_FILE` to isolate a fresh one-time login.
 
-```bash
+```sh
 JOTTACLOUD_LIVE_TEST=1 JOTTACLOUD_READ_ONLY=1 node --import tsx --test test/live.test.ts
-```
-
-Protocol smoke (initialize + `tools/list`) runs in CI as a stand-in for MCP Inspector. For the GUI:
-
-```bash
-npx @modelcontextprotocol/inspector node dist/index.js
 ```
 
 ## Security
 
-- Default root is `/Archive` only; `..` and paths outside the allow-list are rejected.
-- Read-only by default; delete is trash-only and needs `confirm=true`.
-- Tokens live in env or a `0600` file, never in tool arguments by design. Elicitation is the in-app login path.
-- Local processes on the same host coordinate login and refresh using the same token store. Use separate sessions for independent hosts and services.
-- Treat cloud file names and contents as untrusted (prompt injection).
+- Use the narrowest roots for the task. Treat cloud filenames and file contents as untrusted inputs.
+- Keep credentials and local staging outside the repository. Staging allows writes to the local filesystem.
+- Review [write behavior and recovery](docs/agent-capabilities.md#editing-and-recovery) before enabling writes. A public link changes who can access a file.
+- This project uses unofficial Jottacloud interfaces. The [enhancement research](research/05-full-jottacloud-capabilities.md) distinguishes tested behavior from proposals.
 
 ## License
 

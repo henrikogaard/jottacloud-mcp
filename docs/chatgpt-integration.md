@@ -1,90 +1,96 @@
 # Jottacloud in ChatGPT
 
-Status: source implementation, 2026-10-01. This is a private integration to one service owner's Jottacloud account. It is not a public, multi-user connector or an official Jottacloud product. It has not been deployed or verified in a real ChatGPT session.
+[Stdio setup](../README.md#setup) · [Agent tools and examples](agent-capabilities.md) · [Local plugin installation](#local-plugin-installation)
 
-## What is included
+The repository includes a private HTTP service for **one owner's Jottacloud account** and two local stdio plugin packages. The HTTP service is read-only. A live ChatGPT connection, production deployment and public distribution remain unverified.
 
-- A portable MCP Apps file browser with OpenAI sidebar/thread entrypoint metadata.
-- Configured root navigation, breadcrumbs, paginated listings and bounded file-name search. The browser searches file names and reports limits.
-- Safe text previews (rendered as text, never HTML) and small raster-image previews. The browser has no SVG, PDF or Office preview. Large images remain metadata-only.
-- Explicit Use in conversation: select the file, add bounded source content and provenance through `ui/update-model-context`, then send the selection through `ui/message`. Viewing a preview does not send those bytes to the model. Host rejection is shown as an error rather than a success.
-- HTTP exposes the browser by default. Opting into `JOTTACLOUD_HTTP_AGENT_TOOLS=1` also enables read-only agent tools for content search and document extraction. The existing optional stdio write tools are never registered by the HTTP service.
-- A private OAuth authorization-code flow with S256 PKCE, exact owner-approved redirect URIs, browser consent, a separate connection password, short-lived access tokens, refresh rotation/replay rejection and revocation. OAuth token hashes are persisted separately from Jottacloud refresh tokens in a 0600 store. Existing grants are invalid when the issuer, configured roots or HTTP agent tool policy changes.
-- Standalone Claude Code and portable OpenAI local plugin packages, both with the same shared skill and bundled stdio server.
+## What the browser and agent can read
+
+| Connection | What the host can do |
+| --- | --- |
+| Private HTTP, default | Open the MCP Apps browser, list folders, search names and use the app's preview and selection flow. |
+| Private HTTP with `JOTTACLOUD_HTTP_AGENT_TOOLS=1` | Also call nine read tools, read `jotta:///` resources and complete paths under the allowed roots. The connected agent can read file contents directly without a user selecting each file. |
+| Local Claude or OpenAI package | Run the bundled read-only stdio server. This includes prompts, account discovery and trash listing. A host that sets a local staging directory also enables downloads to disk. |
+
+### Browser workflow
+
+1. Open `browse_files` in a host supporting [MCP Apps and the ChatGPT UI](https://developers.openai.com/plugins/build/chatgpt-ui). The resource is `ui://jottacloud/browser.html`. Select a configured root and use breadcrumbs to move between folders. Listings show up to 100 entries per page.
+2. Use `search_browser_files` to find a file or folder by a case-insensitive substring of its name. Queries accept 1–200 characters. Search returns up to 100 matches. Narrow the folder when results are incomplete.
+3. Open a file. The app-only `preview_file` keeps preview bytes in the UI. Text previews display up to 64 KiB as plain text. Complete PNG, JPEG, GIF and WebP images up to 512 KiB can be previewed. Larger images, SVG, PDF and Office files have no visual preview here.
+4. Choose **Use in conversation** to invoke the app-only `select_file`. The app supplies bounded content and source details through `ui/update-model-context` and sends a selection message through `ui/message`. Check for host errors. Opening a preview alone does not add its contents to the conversation.
+
+### Optional direct reads
+
+With the HTTP agent flag enabled, the client gains these tools in addition to the browser.
+
+- `list_roots` and `get_account_info` expose configured roots, the default device and read-only policy. They withhold account identity, quota values, discovered devices and mounts.
+- `list_directory`, `directory_tree` and `get_file_info` provide navigation, metadata and private source links.
+- `search_files` and `search_content` provide metadata filtering and bounded text search. Set `include_documents` for extracted document text.
+- `read_file` and `read_multiple_files` read text, documents and other files. Use `read_file` for page, slide, sheet or line selection. Check the [read limits](agent-capabilities.md#reading-files).
+
+Both HTTP modes exclude `login`, the trash tools, built-in prompts, local staging and all cloud writes, including sharing. Changing the issuer, allowed roots or agent flag invalidates existing grants. Review the new scope on the consent page when reconnecting.
 
 ## Run locally
 
-Requires Node 20.19+ (Node 22 recommended).
+Use the [recommended Node version](../README.md#setup). The browser suite also needs Playwright Chromium.
 
 ```sh
 npm ci
 npm run build
-npm test
 npm run typecheck
+npm test
 npx playwright install chromium
 npm run test:ui
 ```
 
-For visual development, run `npm run dev:ui` and open `http://127.0.0.1:5173/qa.html`. This test-only host contains clearly synthetic files; it is excluded from `ui/index.html`. Open the actual app inside an MCP Apps host to exercise real data. Directly opening `index.html` without a host is not a Jottacloud login flow.
+For visual development, run `npm run dev:ui` and open `http://127.0.0.1:5173/qa.html`. This test host contains synthetic files and is excluded from the packaged app. Opening `ui/index.html` directly cannot sign in to Jottacloud. A real browser session requires an MCP Apps host.
 
 ## Private HTTP service
 
-Provision the Jottacloud session on the machine that will run the service, using the existing `--login` workflow. Keep the one-shot login token out of chat, shell history and manifests. Remove the bootstrap environment variable after successful login.
+Provision an independent Jottacloud session on the service host using the [one-time sign-in procedure](../README.md#setup). Set the dedicated `JOTTACLOUD_TOKEN_STORE` for both sign-in and service startup. Remove the login token from the environment afterwards. Keep the service store separate from stdio clients. Use a single service process per pair of stores. The OAuth state store does not support replicas.
 
-Use a dedicated `JOTTACLOUD_TOKEN_STORE` for the HTTP service. Do not share it with concurrent stdio clients. Use one service process/replica per store. The OAuth state store is also single-process; multiple replicas are not supported.
-
-Set these variables through the host's secret/configuration facility:
+Supply configuration through the host's configuration and secret management facilities.
 
 | Variable | Requirement |
 | --- | --- |
-| `JOTTACLOUD_PUBLIC_URL` | Exact HTTPS origin, without a path. HTTP localhost is accepted only for local tests. |
-| `JOTTACLOUD_ROOTS` | Smallest permitted roots, e.g. `/Sync/Documents`. Does not include Trash implicitly. |
-| `JOTTACLOUD_TOKEN_STORE` | Dedicated persistent Jottacloud credential store. |
-| `JOTTACLOUD_CONNECT_PASSWORD` | Separate, cryptographically random service password, at least 32 characters. This is not a Jottacloud token/password. Only the account owner should know it. |
-| `JOTTACLOUD_OAUTH_REDIRECTS` | Comma-separated exact callback URLs copied from ChatGPT's connection-management page. No wildcard or guessed callback. |
-| `JOTTACLOUD_OAUTH_STORE` | Optional override for the private OAuth state file; default is beside the Jottacloud token file. Persist it and keep it secret. |
-| `JOTTACLOUD_HTTP_AGENT_TOOLS` | Optional `1` to also expose read-only agent tools (`directory_tree`, `search_files`, `search_content`, `read_file`, `read_multiple_files`) and `jotta:///` resources on `/mcp` for non-UI HTTP agents. Default is `0` (browser UI tools only; never exposes `login`, `/Trash`, local staging, or writes). |
-| `HOST` / `PORT` | Default `127.0.0.1:8787`. Set `HOST=0.0.0.0` only behind the intended private deployment's HTTPS reverse proxy. |
+| `JOTTACLOUD_PUBLIC_URL` | Exact HTTPS origin without a path, query, credentials or fragment. Local tests can use HTTP on `localhost` or `127.0.0.1`. |
+| `JOTTACLOUD_ROOTS` | Smallest permitted roots, for example `/Sync/Documents`. Defaults to `/Archive`. |
+| `JOTTACLOUD_TOKEN_STORE` | Dedicated persistent file for the owner's Jottacloud session. |
+| `JOTTACLOUD_CONNECT_PASSWORD` | Separate random connection password of at least 32 characters. Keep it private to the owner. Never reuse a Jottacloud password or token. |
+| `JOTTACLOUD_OAUTH_REDIRECTS` | Comma-separated exact callback URLs copied from ChatGPT's connection settings. Avoid guessed callbacks and wildcards. |
+| `JOTTACLOUD_OAUTH_STORE` | Optional private OAuth state file. Defaults to the Jottacloud token filename with `.oauth.json` appended. Persist and protect both files. |
+| `JOTTACLOUD_HTTP_AGENT_TOOLS` | Defaults to `0`. Set to `1` only when the client should have direct read access to all configured roots. |
+| `HOST` and `PORT` | Default to `127.0.0.1` and `8787`. Bind to other interfaces only behind the intended private HTTPS proxy. |
 
-Then run `npm run start:http`. `/healthz` reports process health only; it does not prove login or Jottacloud availability. Connect ChatGPT to `https://<your-host>/mcp`, choose OAuth/DCR with `jottacloud.read`, and approve read access using the service connection password on the service's consent page. Obtain the exact callback from ChatGPT before completing service configuration.
+After configuration, `npm run start:http` starts the service. `/healthz` reports process health only. To verify access, connect to `https://<your-host>/mcp` using [OAuth and dynamic client registration](https://developers.openai.com/plugins/build/auth) with the `jottacloud.read` scope. Check the roots and permissions on the consent page before entering the service connection password. Anyone with that password can authorize access to the owner's configured roots.
 
-The service binds tokens to `/mcp`; ChatGPT receives service access tokens, never the upstream Jottacloud refresh token. The consent screen always identifies this as a private connection to the owner's account. Do not publish this single-account service as a connector for unrelated users. Giving someone the connection password gives them access to the owner's configured roots.
+The service uses the authorization code flow with S256 PKCE and exact redirect matching. Access tokens are short-lived and bound to `/mcp`. The service rotates refresh tokens, rejects replay and supports revocation. It stores OAuth token hashes separately from upstream Jottacloud credentials in a file with mode `0600`. ChatGPT receives service tokens. The Jottacloud refresh token remains on the service host.
 
-Deploy only after explicit authorization. The repo includes a Dockerfile for a single-process service with externally provisioned persistent credentials; it does not create or modify infrastructure. The HTTPS proxy must preserve the configured host and must not log form bodies, Authorization headers or OAuth callback query strings. The app does not trust forwarded IP headers; rate limiting behind a proxy is conservative and shared unless explicitly configured later.
+Deploy only with explicit authorization. The Dockerfile builds a single-process service that needs externally provisioned persistent credentials. Configure the HTTPS proxy to preserve the expected host and exclude form bodies, authorization headers and callback query strings from logs. The app ignores forwarded client IP headers, so clients behind a proxy can share a rate limit.
 
 ## Local plugin installation
 
-`npm run build` creates `artifacts/plugins/claude` and `artifacts/plugins/openai`. Each has a bundled Node server, `ui/index.html`, LICENSE and `skills/find-and-read/SKILL.md`.
+`npm run build` creates `artifacts/plugins/claude` and `artifacts/plugins/openai`. Each includes a bundled Node server, `ui/index.html`, the license and `skills/find-and-read/SKILL.md`. Both packages force read-only cloud access and inherit roots from the host. The build leaves user marketplace settings untouched.
 
-Validate and test the Claude package before installation:
+Validate and test the [Claude Code package](https://code.claude.com/docs/en/plugins/manifest-reference) before installation.
 
 ```sh
 claude plugin validate ./artifacts/plugins/claude
 claude --plugin-dir ./artifacts/plugins/claude
 ```
 
-Expose the OpenAI folder through a local marketplace following OpenAI's package guide. It uses root `plugin.json` and `mcp.json` with the Agent Plugins schemas and `${PLUGIN_ROOT}` for its bundled server. Local installation is separate from public ChatGPT submission. No user marketplace/config files are changed by the build.
+Expose the OpenAI folder through a local marketplace using the [OpenAI package guide](https://developers.openai.com/plugins/build/plugins). The root `plugin.json` and `mcp.json` use the Agent Plugins schemas and `${PLUGIN_ROOT}` for the bundled server. Installing a local package does not deploy the HTTP service or submit a public plugin.
 
-Both local packages force read-only mode and inherit configured roots from their host. They do not include credentials. Clients on the same host can share one local token store and coordinate refresh. Provision independent sessions on separate hosts and never copy a rotating refresh-token store.
+Neither package contains credentials. Local stdio clients on the same host can share a token store and coordinate refresh. Provision separate sessions on different machines. Never copy a rotating refresh-token store between hosts.
 
-## Acceptance and remaining gates
+## Verification and remaining work
 
-Local automated checks cover root escapes and metadata filtering, paging/search limits, bounded downloads when Range is ignored, invalid binary text detection, OAuth consent/CSRF/PKCE/replay/token persistence, read-only HTTP tools, standalone plugin execution outside the repository, UI-resource delivery and the explicit preview-to-context transition. UI tests cover navigation, search, text safety, unsupported formats, host rejection and narrow-layout overflow. These checks use synthetic data.
+Automated tests use synthetic data to check root restrictions, search and preview limits, OAuth consent and rotation, HTTP tool registration, standalone package execution and the preview-to-conversation flow. The [live metadata smoke test](../README.md#development) checks upstream file access separately. It does not exercise ChatGPT.
 
-Before calling this usable in ChatGPT:
+Before relying on a private ChatGPT connection, verify the following on the authorized host.
 
-1. Review and merge the implementation under explicit merge authorization.
-2. Authorize a named deployment host and HTTPS origin, provision the account owner's dedicated token store and select the allowed roots.
-3. Complete a real ChatGPT OAuth/DCR connection and check the actual host bridge, sidebar/thread entrypoints, navigation, preview and Use in conversation against known test files in those roots.
-4. Verify denied paths and signed-out/expired-token behavior in that environment. Capture evidence without private file bytes or credentials.
+1. Check the HTTPS origin, callback, OAuth registration, consent and reconnect behavior with the intended roots and agent flag.
+2. Inspect `tools/list`. Check navigation, sidebar and thread entrypoints, preview and **Use in conversation** against known test files. Confirm the host receives only the expected selection.
+3. If direct reads are enabled, verify a document read and a denied path. Test signed-out and expired sessions in both modes. Keep file contents and credentials out of recorded evidence.
 
-Public distribution is a separate delivery: multi-user identities and token stores, isolated account authority, onboarding/account removal, public listing/privacy/support metadata and the provider's submission review. No UserInfo endpoint or verified email claim is fabricated by this private provider. Native composer mentions, browser document previews, uploads and HTTP write workflows remain out of scope.
-
-## References
-
-- https://developers.openai.com/plugins/build/extensions
-- https://developers.openai.com/plugins/build/chatgpt-ui
-- https://developers.openai.com/plugins/build/auth
-- https://developers.openai.com/plugins/build/plugins
-- https://developers.openai.com/plugins/guides/submit-claude-plugin
-- https://code.claude.com/docs/en/plugins-reference
+Public distribution would also require isolated user identities and stores, onboarding and removal, privacy and support information, and provider review. The private provider supplies no UserInfo endpoint or verified email claim.
