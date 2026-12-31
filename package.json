@@ -26,6 +26,9 @@
     "dist",
     "LICENSE",
     "README.md",
+    "docs/agent-capabilities.md",
+    "docs/chatgpt-integration.md",
+    "research/05-full-jottacloud-capabilities.md",
     "ui/index.html"
   ],
   "scripts": {
@@ -35,7 +38,9 @@
     "test": "tsx --test test/**/*.test.ts",
     "typecheck": "tsc --noEmit && tsc -p web/tsconfig.json",
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
-    "prepublishOnly": "npm run typecheck && npm run build && npm test",
+    "verify:package": "node --import tsx scripts/verify-package.mjs",
+    "benchmark:index": "node --import tsx scripts/benchmark-index.mjs",
+    "prepublishOnly": "npm run typecheck && npm run build && npm test && npm run verify:package",
     "build:ui": "vite build web --config web/vite.config.ts",
     "dev:ui": "vite --config web/vite.config.ts --host 127.0.0.1 web",
     "start:http": "node dist/http.js",

@@ -2,7 +2,7 @@
 
 [Setup](../README.md#setup) · [Search coverage](#how-to-interpret-a-search) · [Read limits](#reading-files) · [Editing and recovery](#editing-and-recovery) · [Research](../research/05-full-jottacloud-capabilities.md)
 
-This guide covers the source build. The JSON examples are the `params` objects for MCP `tools/call`. Substitute a path under a root returned by `list_roots`. The examples use fictional data. Most agent tools return JSON in a text block. Check `isError` before parsing it and inspect all content blocks for images or resource links.
+This guide covers the source build. The JSON examples are the `params` objects for MCP `tools/call`. Substitute a path under a root returned by `list_roots`. The examples use fictional data. The agent tools return `structuredContent` and legacy JSON text. Use one representation, check `isError` first and inspect all content blocks for images or resource links.
 
 ## Which tools are available
 
@@ -18,6 +18,10 @@ Check `tools/list` on the connected server. A client can hide app-only tools or 
 | `read_file`, `read_multiple_files` | Yes | No | Yes |
 | `jotta:///` resources and path completion | Yes | No | Yes |
 | Built-in prompts, `login`, `list_trash` | Yes | No | No |
+| `list_file_versions`, `read_file_version`, `get_share_info` | Yes | No | No |
+| `index_directory`, `search_index` | Requires a local index directory | No | No |
+| `read_file` with `ocr: true` | Requires local OCR helpers | No | No |
+| `get_backup_status`, `list_photos` | Separate opt-ins with the local CLI | No | No |
 | `download_to_local` | Requires staging | No | No |
 | Cloud writes, including `edit_file` | Requires write mode | No | No |
 | `upload_from_local` | Requires write mode and staging | No | No |
@@ -33,7 +37,7 @@ The local plugin manifests set cloud access to read-only. The [browser and HTTP 
 - Use `roots` and `rootUris` for navigation. Discovered mounts do not grant access. `readOnly` describes cloud writes and `localStagingEnabled` describes local transfers.
 - On stdio, `get_account_info` can return the account name, email, quota, devices, default-device mounts and staging path. HTTP suppresses these details. An empty quota or mount list can mean unavailable metadata.
 - The default root is `/Archive`. `/Sync/Notes` or `/@Laptop/Backup` must be allowed before use. The device name comes from the account. Do not include a Jottacloud username in an agent path.
-- Use the [one-time sign-in procedure](../README.md#setup). The stdio `login` tool checks an existing session and can request input when signed out. Keep credentials outside MCP forms and chat.
+- Use the [one-time sign-in procedure](../README.md#setup). The stdio `login` tool checks the session and returns local setup instructions when signed out. It takes no credentials. Keep credentials outside MCP forms and chat.
 - For a known file, call `get_file_info` with `path` for metadata and a `resource_link`. A folder lookup can return all immediate children. Prefer `list_directory` when you need pagination.
 
 ## Finding files
@@ -95,18 +99,20 @@ To find documents by metadata, combine filters. Each space-separated term must o
 | `list_directory`, `list_trash` | 100 entries | 500 entries | Pass `nextCursor` back as `cursor` |
 | `directory_tree` | 3 levels, 200 entries | 8 levels, 1,000 entries | Open a truncated subtree |
 | `search_files` | 50 matches | 200 matches | Reuse the filters and pass `cursor` |
-| `search_content` | 30 eligible files, 50 matching lines | 100 files, 200 matching lines | Narrow the path, glob or extensions |
+| `search_content` | 30 eligible files, 50 matching lines | 100 files, 200 matching lines | Pass `nextCursor` back as `cursor` with the same filters |
 | `search_content` text budget | 256 KiB per file | 1 MiB per file | Raise `max_file_bytes` within the limit or read the file separately |
 
 **A zero-match result can be incomplete.** Check the following before reporting that a folder contains no matches.
 
-1. For a paged result, follow `nextCursor` until absent. Keep the same filters and sort order. Cursors are offsets into the current result set, so restart after a folder changes.
-2. For content search, compare `filesScanned` with `candidateFiles`. The newest eligible files are selected first. There is no content-search cursor. Repeating a capped request can scan the same files again.
-3. Check `filesSkipped` even if `truncated` is false. A text file known to exceed the byte budget can be skipped entirely. For supported documents the input limit is 10 MiB and the search budget limits extracted text.
-4. Inspect `errors`, `regexLinesSkipped` and `truncated`. Regex matching skips lines longer than 8,192 characters and incomplete final lines. Use a literal for very long lines. A clipped excerpt can still contain a match.
-5. Check `method` and `cached`. A recursive `liststream` response is capped at 8 MiB. If it fails, a folder walk visits up to 200 locations. A truncated walk may miss whole subtrees. Search smaller folders separately.
+1. For listings and `search_files`, follow `nextCursor` until absent. These are offsets into the current result set. Keep filters and sort order fixed and restart after a folder changes.
+2. For `search_content`, pass the returned `nextCursor` as `cursor` with the same path, query, document setting, filters, context and byte limit. Cursors can resume within a file. Page sizes may change. Keep the same server process. A restart, policy or listing change, expiry after ten minutes or eviction from the 256-entry cursor cache can require starting over.
+3. A final page is complete only when `coverage.complete` is true. Check `coverage.skipped` for size, unsupported format and binary counts. Check `partialFiles`, `emptyPages`, `readErrors`, `listingIncomplete` and `previousGaps` inside `coverage`. A gap on an earlier page remains visible on the last page. Keep errors and counts from earlier calls. A retry of the same page may return the same hits.
+4. A text file larger than `max_file_bytes` can be skipped entirely. For supported documents the input limit is 10 MiB and the search budget limits extracted text. Check `regexLinesSkipped` too. Regex skips lines longer than 8,192 characters and incomplete final lines.
+5. Check `method` and `cached`. A recursive `liststream` response is capped at 8 MiB. If it fails, a folder walk visits up to 200 locations. Search smaller folders separately after an incomplete walk.
 
-Tree and search calls reuse recursive listings for 60 seconds by default. `refresh: true` bypasses that listing cache. The cache contains metadata. A repeated content search can still download the selected files again.
+The server orders content matches by newest modification date, path and line. Use `lineKind` to distinguish source and extracted lines. Cite `page`, `slide` or `sheet` and `revision` when provided. Stdio hosts that send an MCP progress token can receive file counts for content searches, batches and index scans. Cancellation stops scheduling additional work.
+
+Tree and search calls reuse recursive listings for 60 seconds by default. `refresh: true` bypasses that listing cache. The cache contains metadata. Content continuations refresh the listing to check the snapshot. Repeated scans can download the selected files again.
 
 ## Reading files
 
@@ -132,7 +138,7 @@ Tree and search calls reuse recursive listings for 60 seconds by default. `refre
 | PNG, JPEG, GIF, WebP | A complete image or available thumbnail can appear as an MCP `image` block alongside metadata. Check `thumbnail`. A partial byte range is unsuitable as a full preview. |
 | Other binary or raw reads | Use `extract_text: false` to bypass document extraction and `thumbnail: false` to suppress thumbnail fallback. Check `encoding` before decoding the returned `content`. |
 
-Inline document extraction accepts up to 10 MiB of input and returns up to 512 KiB of UTF-8 text. Archive expansion has separate limits of 500 entries, 4 MiB per entry and 16 MiB total. Scanned pages may contain no extractable text. OCR, layout reconstruction and editing binary Office documents are outside these tools.
+Inline document extraction accepts up to 10 MiB of input and returns up to 512 KiB of UTF-8 text. Archive expansion has separate limits of 500 entries, 4 MiB per entry and 16 MiB total. Check `emptyPages` for PDF pages with no recognized text. See [local OCR](#local-ocr-for-scanned-pdfs). The server does not reconstruct layouts or edit binary Office documents.
 
 ### Read several files
 
@@ -147,13 +153,48 @@ Inline document extraction accepts up to 10 MiB of input and returns up to 512 K
 }
 ```
 
-A batch accepts 1–20 paths. Defaults are 64 KiB per file and 256 KiB overall. Both caps can be raised to 512 KiB. The shared budget limits returned content, so network reads can exceed it. Check each item in `files` for `error` or `truncated`. Earlier paths consume the budget first. Use individual `read_file` calls for native image blocks, page selection or per-file line ranges.
+A batch accepts 1–20 paths. Defaults are 64 KiB per file and 256 KiB overall. Both caps can be raised to 512 KiB. The server allocates the remaining budget in request order and stops fetching when it runs out. Short reads leave room for the next file. Partial binary files are skipped. Document extraction can still require a larger download. Compare `totalSourceBytes` for successfully read inputs with `totalBytesReturned`. Check each item in `files` for `error` or `truncated`. Earlier paths consume the budget first. Use individual `read_file` calls for native image blocks, page selection or per-file line ranges.
 
 ### Cite and revisit a result
 
-Use the returned `uri` for a private citation such as `jotta:///Archive/Projects/meeting%20notes.md`. `resources/list` includes configured roots. Hosts with completion support can suggest paths. A folder resource returns JSON. A file resource can return text or a blob. Prefer `read_file` when you need truncation flags or a continuation offset. Do not create a public share to cite a private source.
+Use the returned `uri` for a private citation such as `jotta:///Archive/Projects/meeting%20notes.md`. `resources/list` includes configured roots. Hosts with completion support can suggest paths. A folder resource returns JSON. A file resource can return text or a blob. Check the resource block’s `_meta.truncated`, `nextOffset`, `endPage` and `revision`. Switch to `read_file` to continue a clipped read. Do not create a public share to cite a private source.
 
 Stdio also offers `find_in_jottacloud` with a required `topic`, `summarize_folder` and `recent_changes` with optional `days` as a string (default `"7"`). All accept an optional `path`. The last prompt uses modification dates and cannot reconstruct deleted or intermediate versions.
+
+## History and existing shares
+
+- Use `list_file_versions` with `path` and select a `revision` from `versions`. Call `read_file_version` with that path and integer revision. The server checks the full download against the reported length and MD5 before returning a bounded read. Missing checksums, incomplete revisions, mismatches and inputs over 10 MiB are rejected. Cite the revision separately from the current file URI. These tools never restore or replace a file.
+- `get_share_info` checks existing public link metadata on a file or folder. It returns `shared` without revealing a link by default. Set `include_link: true` only when the user requests the existing URL. An absent link does not rule out invitations or other kinds of access.
+
+These stdio tools use unofficial JFS responses. Historical availability can vary by mount. See the [verification notes](../research/05-full-jottacloud-capabilities.md#live-verification-boundaries).
+
+## Optional local tools
+
+These features run on the stdio host, including locally installed plugins that inherit the corresponding settings. HTTP clients cannot invoke them. Cloud read-only mode still permits local index writes when configured.
+
+### Search a private index
+
+1. Set `JOTTACLOUD_INDEX_DIR` to a dedicated absolute directory outside the repository and staging. Use Node 22.20+ or 24.12+ with `node:sqlite` and FTS5. Paths and metadata are indexed by default. `JOTTACLOUD_INDEX_TEXT=1` also saves up to 256 KiB of text per supported file. The SQLite database contains readable private data. Protect the directory and its backups.
+2. Call `index_directory` with the exact allowed folder in `path`. Follow `nextCursor` with the same folder. `max_files` accepts 1–100, defaulting to 100 for metadata and 30 with text. A byte budget can end the page earlier. Only complete listings can remove absent files. A repeat scan reuses unchanged entries when version metadata is available.
+3. Call `search_index` with the same `path` and a `query` of 1–16 literal terms. All terms must match. Follow `nextCursor` for more results. The default `limit` is 20, maximum 50. Word search uses `unicode61`. For partial filenames or identifiers, set `JOTTACLOUD_INDEX_TOKENIZER=trigram` and rebuild. Each substring term needs at least three characters.
+4. Inspect `lastCompleteScan`, `scanComplete`, `partial`, `errors` and `stale`. Each result is checked against current metadata. Changed or inaccessible matches are withheld. Refresh with `index_directory` to discover new files. A completed scan does not imply every document was extractable. Reopen a source with `read_file` before quoting it.
+
+The index is local to a token store. On the next authorized index operation, a change of account, device, roots, extractor version, text setting or tokenizer invalidates the old cache and requires a rebuild. No background process runs. Disabling the directory setting leaves the existing database on disk.
+
+### Local OCR for scanned PDFs
+
+Set `JOTTACLOUD_OCR_DIR` to the absolute directory containing [Poppler's pdftoppm](https://manpages.debian.org/stable/poppler-utils/pdftoppm.1.en.html) and [Tesseract](https://tesseract-ocr.github.io/tessdoc/Command-Line-Usage.html). Choose installed languages with `JOTTACLOUD_OCR_LANGUAGES`, for example `nor+eng`.
+
+Call `read_file` with `ocr: true` and an optional page range. Pages with embedded text keep that text. Up to ten pages without text are rendered and recognized per call. Continue with `start_page` after the last returned page. OCR results have an `[OCR]` label and `sections[].ocr`. Verify important numbers visually. The helpers use pipes and each subprocess has a 30-second timeout. No cloud file is modified. Searches and indexing use native extraction only.
+
+### Local backup status and photo browsing
+
+Configure `JOTTACLOUD_CLI` with the absolute path to an existing, signed-in `jotta-cli` executable. **The CLI has its own account and permissions.** Verify the daemon's account on the host first. The normal file roots do not grant CLI access.
+
+- `JOTTACLOUD_CLI_STATUS=1` enables `get_backup_status`. It returns selected status fields and aggregate counters. `recognized: false` means the response had no recognized fields. Missing values do not establish that backups are healthy.
+- `JOTTACLOUD_PHOTO_ROOTS` enables `list_photos` for a separate comma-separated allowlist, for example `Photos/Timeline/2026,Photos/Albums/Receipts`. Omit `path` to discover roots. Supply one of those paths or a descendant to get CLI listing lines. Use `cursor` and `limit` to page through them. Choose a smaller folder if the full listing exceeds 1 MiB.
+
+The adapter issues only `status --json` and `ls`. It cannot download a photo, change daemon settings or search photos by visual similarity.
 
 ## Editing and recovery
 
@@ -182,7 +223,7 @@ These operations require a writable stdio server (`JOTTACLOUD_READ_ONLY=0`). Eve
 | `copy_file`, `move_file` | Take `from` and `to` for a file or folder. Identical and overlapping paths are rejected. |
 | `delete_file` | Moves an item to trash only with `confirm: true`. There is no permanent-delete tool. |
 | `restore_file` | Use `list_trash` to identify the source under `/Trash` and choose a destination under an allowed root. |
-| `create_share_link`, `revoke_share_link` | Enable or disable public file sharing. Treat returned links as access-bearing information. Folder invitations have no dedicated tool. |
+| `create_share_link`, `revoke_share_link` | Enable or disable public file or folder sharing. Treat returned links as access-bearing information. Folder invitations have no dedicated tool. |
 
 **Prefer a new destination.** For copy, move and restore, `overwrite: true` trashes an existing destination before transferring the source. A failure between those requests can require manual recovery from trash.
 

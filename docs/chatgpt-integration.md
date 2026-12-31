@@ -10,7 +10,7 @@ The repository includes a private HTTP service for **one owner's Jottacloud acco
 | --- | --- |
 | Private HTTP, default | Open the MCP Apps browser, list folders, search names and use the app's preview and selection flow. |
 | Private HTTP with `JOTTACLOUD_HTTP_AGENT_TOOLS=1` | Also call nine read tools, read `jotta:///` resources and complete paths under the allowed roots. The connected agent can read file contents directly without a user selecting each file. |
-| Local Claude or OpenAI package | Run the bundled read-only stdio server. This includes prompts, account discovery and trash listing. A host that sets a local staging directory also enables downloads to disk. |
+| Local Claude or OpenAI package | Run the bundled read-only stdio server. This includes prompts, account discovery and trash listing. A host can also opt into [local indexing, OCR and CLI access](agent-capabilities.md#optional-local-tools) or staging for downloads. |
 
 ### Browser workflow
 
@@ -25,10 +25,10 @@ With the HTTP agent flag enabled, the client gains these tools in addition to th
 
 - `list_roots` and `get_account_info` expose configured roots, the default device and read-only policy. They withhold account identity, quota values, discovered devices and mounts.
 - `list_directory`, `directory_tree` and `get_file_info` provide navigation, metadata and private source links.
-- `search_files` and `search_content` provide metadata filtering and bounded text search. Set `include_documents` for extracted document text.
+- `search_files` and `search_content` provide metadata filtering and bounded text search. Set `include_documents` for extracted document text. Continue with `nextCursor` until absent and check `coverage.complete`. A cursor can span HTTP requests to the same service process.
 - `read_file` and `read_multiple_files` read text, documents and other files. Use `read_file` for page, slide, sheet or line selection. Check the [read limits](agent-capabilities.md#reading-files).
 
-Both HTTP modes exclude `login`, the trash tools, built-in prompts, local staging and all cloud writes, including sharing. Changing the issuer, allowed roots or agent flag invalidates existing grants. Review the new scope on the consent page when reconnecting.
+Both HTTP modes exclude `login`, the trash tools, built-in prompts, history and share inspection, staging, SQLite indexing, OCR, local CLI commands and all cloud writes. Direct reads return structured results with the same scope as the JSON text. Disconnecting cancels scans. The HTTP endpoint returns a single JSON response without streaming progress. Changing the issuer, allowed roots or agent flag invalidates existing grants. Review the new scope on the consent page when reconnecting.
 
 ## Run locally
 
