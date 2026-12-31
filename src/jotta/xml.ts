@@ -20,7 +20,20 @@ export type JfsEntry = {
   shareUrl?: string;
 };
 
+export type FileVersion = {
+  revision: number;
+  current: boolean;
+  size?: number;
+  md5?: string;
+  state?: string;
+  created?: string;
+  modified?: string;
+  mime?: string;
+};
+
 export type JfsListing = {
+  publicURI?: string;
+  publicSharePath?: string;
   kind: "folder";
   name: string;
   path: string;
@@ -211,6 +224,7 @@ function mapListstreamFile(raw: Record<string, unknown>, opts?: ParsePathOptions
     created: normalizeJfsTimestamp(text(raw.created)),
     state: text(raw.state),
     uuid: attr(raw, "uuid"),
+    revision: numberish(text(raw.revision) ?? text(raw.number)),
     deleted: attr(raw, "deleted") != null,
   };
 }
@@ -351,6 +365,27 @@ function numberish(value: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+export function parseVersions(xml: string): FileVersion[] {
+  const data = parser.parse(xml) as Record<string, unknown>;
+  throwIfJfsError(data);
+  const file = data.file as Record<string, unknown> | undefined;
+  if (!file || attr(file, "deleted") != null) throw new Error("Choose an active file for version history.");
+  const history = file.revisions as { revision?: unknown } | undefined;
+  const versions = new Map<number, FileVersion>();
+  for (const item of [file.currentRevision, ...asArray(history?.revision)]) {
+    if (!item || typeof item !== "object") continue;
+    const row = item as Record<string, unknown>;
+    const revision = numberish(text(row.number));
+    if (revision === undefined || !Number.isSafeInteger(revision) || revision < 0 || versions.has(revision)) continue;
+    versions.set(revision, {
+      revision, current: item === file.currentRevision, size: numberish(text(row.size)), md5: text(row.md5),
+      state: text(row.state), created: normalizeJfsTimestamp(text(row.created)),
+      modified: normalizeJfsTimestamp(text(row.modified)), mime: text(row.mime),
+    });
+  }
+  return [...versions.values()].sort((a, b) => b.revision - a.revision);
+}
+
 export function parseJfsXml(xmlText: string, opts?: { devicePrefix?: string }): JfsNode {
   const data = parser.parse(xmlText) as Record<string, unknown>;
   throwIfJfsError(data);
@@ -394,6 +429,8 @@ export function parseJfsXml(xmlText: string, opts?: { devicePrefix?: string }): 
   return {
     kind: "folder",
     name,
+    publicURI: text(root.publicURI) ?? attr(root, "publicURI"),
+    publicSharePath: text(root.publicSharePath) ?? attr(root, "publicSharePath"),
     path: selfPath.startsWith("/") ? selfPath : `/${selfPath}`,
     folders,
     files,

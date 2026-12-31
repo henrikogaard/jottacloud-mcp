@@ -13,6 +13,16 @@ export type ExtractOptions = {
   startPage?: number;
   endPage?: number;
   sheet?: string;
+  signal?: AbortSignal;
+  ocr?: (pdf: Buffer, page: number) => Promise<string>;
+};
+
+export type SourceSection = {
+  firstLine: number;
+  page?: number;
+  slide?: number;
+  sheet?: string;
+  ocr?: boolean;
 };
 
 export type ExtractedDocument = {
@@ -23,6 +33,8 @@ export type ExtractedDocument = {
   startPage?: number;
   endPage?: number;
   sheets?: string[];
+  sections?: SourceSection[];
+  emptyPages?: number[];
 };
 
 const MAX_ZIP_ENTRIES = 500;
@@ -152,11 +164,16 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
     const endPage = Math.max(startPage, Math.min(opts.endPage ?? totalPages, totalPages));
 
     const parts: string[] = [];
+    const sections: SourceSection[] = [];
+    const emptyPages: number[] = [];
+    let firstLine = 1;
+    let ocrPages = 0;
     let totalLen = 0;
     let charTruncated = false;
     let lastExtractedPage = startPage - 1;
 
     for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
+      opts.signal?.throwIfAborted();
       const page = await pdf.getPage(pageNum);
       const tc = await page.getTextContent();
       const lines: string[] = [];
@@ -172,9 +189,25 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
         }
       }
       if (currentLine.trim()) lines.push(currentLine.trimEnd());
-      const block = `--- Page ${pageNum} ---\n${lines.join("\n").trim()}`;
+      let text = lines.join("\n").trim();
       const sepLen = parts.length > 0 ? 2 : 0;
-
+      if (totalLen + sepLen >= opts.maxChars) {
+        charTruncated = true;
+        break;
+      }
+      const useOcr = !text && opts.ocr !== undefined;
+      if (useOcr) {
+        if (ocrPages >= 10) {
+          charTruncated = true;
+          break;
+        }
+        text = await opts.ocr!(bytes, pageNum);
+        ocrPages++;
+      }
+      if (!text) emptyPages.push(pageNum);
+      sections.push({ firstLine, page: pageNum, ocr: useOcr || undefined });
+      const block = `--- Page ${pageNum} ---${useOcr ? " [OCR]" : ""}\n${text}`;
+      firstLine += block.split("\n").length + 1;
       const clipped = clampText(block, opts.maxChars - totalLen - sepLen);
       if (clipped.truncated) {
         if (clipped.text) {
@@ -192,6 +225,8 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
     const pageTruncated = startPage > 1 || lastExtractedPage < totalPages;
     return {
       format: "pdf",
+      sections,
+      emptyPages: emptyPages.length ? emptyPages : undefined,
       text: parts.join("\n\n"),
       truncated: charTruncated || pageTruncated,
       totalPages,
@@ -428,6 +463,19 @@ function odfValue(attrs: OrderedNode): string {
 }
 
 // Repeated ODS cells and XLSX shared strings can expand well beyond the XML size.
+// Derive locations at extraction time. Document text can itself contain fake headings.
+class SectionMap {
+  readonly items: SourceSection[] = [];
+  private offset = 0;
+  private line = 1;
+
+  record(text: string, location: Omit<SourceSection, "firstLine">) {
+    if (text) this.line += text.slice(this.offset).split("\n").length + 1;
+    this.offset = text.length;
+    this.items.push({ firstLine: this.line, ...location });
+  }
+}
+
 class OfficeText {
   text = "";
   clipped = false;
@@ -585,6 +633,7 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
 
   const output = new OfficeText(opts.maxChars);
   let truncated = selected.length < sheetDefs.length;
+  const sections = new SectionMap();
 
   for (const sheet of selected) {
     if (output.clipped || output.remaining <= (output.text ? 2 : 0)) {
@@ -597,6 +646,7 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
       worksheet?: { sheetData?: { row?: unknown } };
     };
     const rows = asArray(data.worksheet?.sheetData?.row) as Record<string, unknown>[];
+    sections.record(output.text, { sheet: sheet.name });
     output.append(`${output.text ? "\n\n" : ""}--- Sheet: ${sheet.name} ---`);
 
     for (const row of rows) {
@@ -647,6 +697,7 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
     text: output.text,
     truncated: truncated || output.clipped,
     sheets: allSheetNames,
+    sections: sections.items,
   };
 }
 
@@ -678,6 +729,7 @@ function extractPptx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
   const endPage = Math.max(startPage, Math.min(opts.endPage ?? totalPages, totalPages));
 
   const output = new OfficeText(opts.maxChars);
+  const sections = new SectionMap();
   let lastPage: number | undefined;
   let truncated = startPage > 1 || endPage < totalPages;
   for (let i = startPage - 1; i < endPage; i++) {
@@ -694,6 +746,7 @@ function extractPptx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
     }
     const parsed = orderedXml.parse(assertSafeXml(read().toString("utf8")));
     const slide = collectXmlText(parsed, { paraTags: new Set(["a:p"]), textTag: "a:t" });
+    sections.record(output.text, { slide: i + 1 });
     output.append(`${separator}--- Slide ${i + 1} ---\n${slide.text.trim()}`);
     truncated ||= slide.truncated;
     lastPage = i + 1;
@@ -706,6 +759,7 @@ function extractPptx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
     totalPages,
     startPage,
     endPage: lastPage,
+    sections: sections.items,
   };
 }
 

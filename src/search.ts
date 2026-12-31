@@ -1,3 +1,4 @@
+import { continuation, listingFingerprint, StaleCursorError, textFingerprint, type Operation } from "./operations.js";
 import type { AppConfig } from "./config.js";
 import type { JottaClient } from "./jotta/client.js";
 import { assertAllowedPath, fileUri } from "./jotta/paths.js";
@@ -28,7 +29,7 @@ export type SearchClient = Pick<
   JottaClient,
   "getNode" | "liststream" | "readBytes" | "extraRootsFor"
 > &
-  Partial<Pick<JottaClient, "liststreamCached" | "readThumbnail">>;
+  Partial<Pick<JottaClient, "liststreamCached" | "readThumbnail" | "getUsername">>;
 
 const MAX_GLOB_LENGTH = 256;
 const MAX_BRACE_ALTS = 16;
@@ -86,7 +87,9 @@ const DEFAULT_TEXT_EXTENSIONS = new Set([
 ]);
 
 export function enrichEntry(entry: JfsEntry): EnrichedEntry {
-  return { ...entry, uri: fileUri(entry.path) };
+  // Public URLs grant access. They belong only in explicit share tools.
+  const { publicURI, publicSharePath, shareUrl, ...safe } = entry;
+  return { ...safe, uri: fileUri(entry.path) };
 }
 
 export function extensionOf(name: string): string {
@@ -260,6 +263,7 @@ export async function collectSubtree(
   extraRoots: string[] = [],
   opts: {
     refresh?: boolean;
+    signal?: AbortSignal;
     includeDeleted?: boolean;
     maxDepth?: number;
     exclude?: string[];
@@ -282,8 +286,9 @@ export async function collectSubtree(
   };
 
   try {
+    opts.signal?.throwIfAborted();
     const loaded = client.liststreamCached
-      ? await client.liststreamCached(start, extraRoots, { refresh: opts.refresh })
+      ? await client.liststreamCached(start, extraRoots, { refresh: opts.refresh, signal: opts.signal })
       : { entries: await client.liststream(start, extraRoots), cached: false };
     const deletedFolders = new Set(
       opts.includeDeleted ? [] : loaded.entries.filter((e) => e.kind === "folder" && e.deleted).map((e) => e.path),
@@ -313,13 +318,14 @@ export async function collectSubtree(
     let truncated = false;
 
     while (queue.length > 0) {
+      opts.signal?.throwIfAborted();
       if (visits >= config.limits.searchMaxVisits) {
         truncated = true;
         break;
       }
       const { path: current, depth } = queue.shift()!;
       visits += 1;
-      const node = await client.getNode(current, extraRoots);
+      const node = await client.getNode(current, extraRoots, opts.signal);
       if (node.kind === "file") {
         if (filterEntry(node)) entries.push(node);
         continue;
@@ -339,7 +345,7 @@ export async function collectSubtree(
   }
 }
 
-export type SearchFilesOptions = {
+export type SearchFilesOptions = Operation & {
   query?: string;
   path?: string;
   glob?: string;
@@ -370,7 +376,7 @@ export async function searchFiles(
     config,
     startInput,
     [],
-    { refresh: opts.refresh, includeDeleted: opts.include_deleted },
+    { refresh: opts.refresh, signal: opts.signal, includeDeleted: opts.include_deleted },
   );
 
   const tokens = (opts.query ?? "")
@@ -475,7 +481,7 @@ export async function searchFiles(
   };
 }
 
-export type DirectoryTreeOptions = {
+export type DirectoryTreeOptions = Operation & {
   path?: string;
   max_depth?: number;
   max_entries?: number;
@@ -502,7 +508,7 @@ export async function buildDirectoryTree(
     startInput,
     [],
     // Inspect one additional level so depth-limited folders can report visible children.
-    { refresh: opts.refresh, maxDepth: maxDepth + 1, exclude: opts.exclude },
+    { refresh: opts.refresh, signal: opts.signal, maxDepth: maxDepth + 1, exclude: opts.exclude },
   );
 
   const childrenByParent = new Map<string, Map<string, JfsEntry>>();
@@ -582,7 +588,8 @@ export async function buildDirectoryTree(
   };
 }
 
-export type ContentSearchOptions = {
+export type ContentSearchOptions = Operation & {
+  cursor?: string;
   query: string;
   path: string;
   regex?: boolean;
@@ -599,6 +606,11 @@ export type ContentSearchOptions = {
 };
 
 export type ContentMatch = {
+  revision?: number;
+  lineKind: "source" | "extracted";
+  page?: number;
+  slide?: number;
+  sheet?: string;
   path: string;
   uri: string;
   line: number;
@@ -669,7 +681,7 @@ export async function searchContent(
     config,
     opts.path,
     [],
-    { refresh: opts.refresh },
+    { refresh: !!opts.cursor || opts.refresh, signal: opts.signal },
   );
 
   const globMatcher = opts.glob ? compileGlob(opts.glob) : undefined;
@@ -687,120 +699,136 @@ export async function searchContent(
   const contextLines = Math.max(0, Math.min(opts.context_lines ?? 0, 2));
 
   const candidates: JfsEntry[] = [];
-  let filesSkipped = 0;
-
+  const skipped = { size: 0, unsupported: 0, binary: 0 };
   for (const entry of entries) {
     if (entry.kind !== "file") continue;
     if (globMatcher) {
-      const rel = entry.path.startsWith(`${start}/`) ? entry.path.slice(start.length + 1) : entry.name;
+      const rel = entry.path.slice(start.length + 1);
       if (!globMatcher(rel, entry.name) && !globMatcher(entry.path, entry.name)) continue;
     }
-
-    const ext = extensionOf(entry.name);
-    const isDoc = detectDocumentFormat(entry.name, entry.mime) !== undefined;
-    const isTextByExtOrMime = !isDoc && (DEFAULT_TEXT_EXTENSIONS.has(ext) || isTextMime(entry.mime));
-
-    if (customExts) {
-      if (!customExts.has(ext)) continue;
-    } else if (!isTextByExtOrMime && !(opts.include_documents && isDoc)) {
-      filesSkipped += 1;
+    const doc = detectDocumentFormat(entry.name, entry.mime);
+    if (customExts && !customExts.has(extensionOf(entry.name))) continue;
+    if (doc ? !opts.include_documents : !customExts && !isIndexableText(entry)) {
+      skipped.unsupported++;
       continue;
     }
-
-    const limitForFile = isDoc && opts.include_documents ? config.limits.extractMaxBytes : maxFileBytes;
-    if ((entry.size ?? 0) > limitForFile) {
-      filesSkipped += 1;
+    if ((entry.size ?? 0) > (doc ? config.limits.extractMaxBytes : maxFileBytes)) {
+      skipped.size++;
       continue;
     }
-
     candidates.push(entry);
   }
-
-  const ordered = sortEntries(candidates, "modified", "desc");
-  const selected = ordered.slice(0, maxFiles);
-  let truncated = listTruncated || ordered.length > selected.length;
-
+  candidates.sort((a, b) => parseEpoch(b.modified) - parseEpoch(a.modified) || comparePaths(a, b));
+  const fingerprint = listingFingerprint([
+    "scan", client.getUsername?.(), config.device, config.roots, start, listTruncated, method,
+    opts.query, !!opts.regex, !!opts.case_sensitive, opts.glob, [...(customExts ?? [])].sort(),
+    !!opts.include_documents, maxFileBytes, contextLines, skipped, !!opts.sanitizeErrors,
+  ], candidates);
+  const page = continuation(client, fingerprint, opts.cursor);
+  const first = page.start.file;
+  const stop = Math.min(candidates.length, first + maxFiles);
   const matches: ContentMatch[] = [];
-  let filesScanned = 0;
-  let regexLinesSkipped = 0;
   const errors: { path: string; error: string }[] = [];
+  let filesScanned = 0;
+  let partialFiles = 0;
+  let emptyPages = 0;
+  let regexLinesSkipped = 0;
+  let nextFile = first;
+  let nextLine = 0;
+  let contentHash: string | undefined;
 
-  let cursor = 0;
-  const concurrency = Math.min(4, selected.length || 1);
-  const worker = async () => {
-    while (cursor < selected.length) {
-      if (matches.length >= maxMatches) {
-        truncated = true;
-        break;
+  // Process bounded windows in listing order, independent of response timing.
+  // Only advance a cursor through rows actually consumed by the caller.
+  for (let from = first; from < stop && matches.length < maxMatches; from += 4) {
+    opts.signal?.throwIfAborted();
+    const batch = candidates.slice(from, Math.min(stop, from + 4));
+    const results = await Promise.allSettled(batch.map((file) =>
+      readFilePayload(client, config, file.path, {
+        max_bytes: maxFileBytes, searchMaxBytes: maxFileBytes, extract_text: !!opts.include_documents,
+        signal: opts.signal, thumbnail: false,
+      })));
+    for (let j = 0; j < results.length && matches.length < maxMatches; j++) {
+      opts.signal?.throwIfAborted();
+      const file = batch[j]!;
+      const result = results[j]!;
+      const index = from + j;
+      const resumeLine = index === first ? page.start.line : 0;
+      nextFile = index + 1;
+      await opts.progress?.(nextFile - first, stop - first);
+      if (result.status === "rejected") {
+        if (resumeLine) throw new StaleCursorError();
+        errors.push({ path: file.path, error: opts.sanitizeErrors ? "Unable to read this file."
+          : result.reason instanceof Error ? result.reason.message : String(result.reason) });
+        continue;
       }
-      const idx = cursor++;
-      const file = selected[idx]!;
-      try {
-        const isDoc = detectDocumentFormat(file.name, file.mime) !== undefined;
-        const payload = await readFilePayload(client, config, file.path, {
-          max_bytes: maxFileBytes,
-          searchMaxBytes: maxFileBytes,
-          extract_text: Boolean(opts.include_documents && isDoc),
-          thumbnail: false,
-        });
-        filesScanned += 1;
-        if (payload.truncated) truncated = true;
-        if (payload.encoding !== "utf8") {
-          filesSkipped += 1;
+      const payload = result.value;
+      if (resumeLine && page.start.contentHash !== textFingerprint(payload.content)) throw new StaleCursorError();
+      filesScanned++;
+      if (payload.truncated) partialFiles++;
+      emptyPages += payload.emptyPages?.length ?? 0;
+      if (payload.encoding !== "utf8") {
+        skipped.binary++;
+        continue;
+      }
+      const lines = payload.content.split(/\r?\n/);
+      let sectionIndex = -1;
+      const sections = payload.sections ?? [];
+      for (let i = resumeLine; i < lines.length; i++) {
+        const rawLine = lines[i]!;
+        // Clipping a line can manufacture a match for an end anchor.
+        if (opts.regex && (rawLine.length > MAX_REGEX_LINE_CHARS || (payload.truncated && i === lines.length - 1))) {
+          regexLinesSkipped++;
           continue;
         }
-        const lines = payload.content.split(/\r?\n/);
-        for (let i = 0; i < lines.length; i++) {
-          const rawLine = lines[i]!;
-          // Clipping a line can manufacture a match for an end anchor.
-          if (opts.regex && (rawLine.length > MAX_REGEX_LINE_CHARS || (payload.truncated && i === lines.length - 1))) {
-            regexLinesSkipped += 1;
-            truncated = true;
-            continue;
-          }
-          const hit = matcher(rawLine);
-          if (!hit) continue;
-          if (matches.length >= maxMatches) {
-            truncated = true;
-            break;
-          }
-          const match: ContentMatch = {
-            path: file.path,
-            uri: fileUri(file.path),
-            line: i + 1,
-            text: excerpt(rawLine, hit.index, hit.length),
-          };
-          if (contextLines > 0) {
-            match.before = lines.slice(Math.max(0, i - contextLines), i).map((l) => excerpt(l));
-            match.after = lines.slice(i + 1, i + 1 + contextLines).map((l) => excerpt(l));
-          }
-          matches.push(match);
+        const hit = matcher(rawLine);
+        if (!hit) continue;
+        while (sections[sectionIndex + 1]?.firstLine <= i + 1) sectionIndex++;
+        const section = sections[sectionIndex];
+        const match: ContentMatch = {
+          path: file.path, uri: fileUri(file.path), revision: payload.revision ?? file.revision,
+          line: i + 1, lineKind: payload.extractedFrom ? "extracted" : "source",
+          page: section?.page, slide: section?.slide, sheet: section?.sheet,
+          text: excerpt(rawLine, hit.index, hit.length),
+        };
+        if (contextLines > 0) {
+          match.before = lines.slice(Math.max(0, i - contextLines), i).map(l => excerpt(l));
+          match.after = lines.slice(i + 1, i + 1 + contextLines).map(l => excerpt(l));
         }
-      } catch (err) {
-        truncated = true;
-        const error = opts.sanitizeErrors
-          ? "Unable to read this file."
-          : err instanceof Error ? err.message : String(err);
-        errors.push({ path: file.path, error });
+        matches.push(match);
+        if (matches.length === maxMatches) {
+          if (i + 1 < lines.length) {
+            nextFile = index;
+            nextLine = i + 1;
+            contentHash = textFingerprint(payload.content);
+          }
+          break;
+        }
       }
     }
-  };
+  }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
+  const filesSkipped = skipped.size + skipped.unsupported + skipped.binary;
+  const gap = listTruncated || filesSkipped > 0 || partialFiles > 0 || emptyPages > 0 ||
+    regexLinesSkipped > 0 || errors.length > 0 || !!page.start.gap;
+  const nextCursor = nextFile < candidates.length
+    ? page.next({ file: nextFile, line: nextLine, contentHash, gap }) : undefined;
   return {
-    query: opts.query,
-    path: start,
-    method,
-    cached,
-    filesScanned,
-    filesSkipped,
-    regexLinesSkipped,
-    candidateFiles: ordered.length,
-    truncated,
-    matches,
-    errors: errors.length ? errors : undefined,
+    query: opts.query, path: start, method, cached, filesScanned, filesSkipped, regexLinesSkipped,
+    candidateFiles: candidates.length, nextCursor, truncated: gap || !!nextCursor,
+    coverage: {
+      skipped, partialFiles, emptyPages, readErrors: errors.length, listingIncomplete: listTruncated,
+      remainingFiles: candidates.length - nextFile, previousGaps: !!page.start.gap, complete: !gap && !nextCursor,
+    },
+    matches, errors: errors.length ? errors : undefined,
   };
+}
+
+export function comparePaths(a: JfsEntry, b: JfsEntry) {
+  return a.path < b.path ? -1 : a.path === b.path ? 0 : 1;
+}
+
+export function isIndexableText(entry: JfsEntry) {
+  return DEFAULT_TEXT_EXTENSIONS.has(extensionOf(entry.name)) || isTextMime(entry.mime);
 }
 
 function excerpt(line: string, index = 0, length = 0): string {

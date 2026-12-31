@@ -9,6 +9,13 @@ export type AppConfig = {
   device: string;
   defaultMount: string;
   localStagingDir?: string;
+  indexDir?: string;
+  indexText?: boolean;
+  ocrDir?: string;
+  ocrLanguages?: string;
+  cliPath?: string;
+  cliStatus?: boolean;
+  photoRoots?: string[];
   httpAgentTools: boolean;
   cacheTtlMs: number;
   limits: {
@@ -84,6 +91,13 @@ export function loadConfig(): AppConfig {
     device: process.env.JOTTACLOUD_DEVICE?.trim() || "Jotta",
     defaultMount: process.env.JOTTACLOUD_MOUNT?.trim() || "Archive",
     localStagingDir: localRaw ? resolve(localRaw) : undefined,
+    indexDir: process.env.JOTTACLOUD_INDEX_DIR?.trim() || undefined,
+    indexText: truthy(process.env.JOTTACLOUD_INDEX_TEXT),
+    ocrDir: process.env.JOTTACLOUD_OCR_DIR?.trim() || undefined,
+    ocrLanguages: process.env.JOTTACLOUD_OCR_LANGUAGES?.trim() || "eng",
+    cliPath: process.env.JOTTACLOUD_CLI?.trim() || undefined,
+    cliStatus: truthy(process.env.JOTTACLOUD_CLI_STATUS),
+    photoRoots: csv(process.env.JOTTACLOUD_PHOTO_ROOTS),
     httpAgentTools: truthy(process.env.JOTTACLOUD_HTTP_AGENT_TOOLS),
     cacheTtlMs: nonNegativeInt(process.env.JOTTACLOUD_CACHE_TTL_MS, 60_000),
     limits: {
