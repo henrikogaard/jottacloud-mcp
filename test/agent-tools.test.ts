@@ -490,6 +490,7 @@ describe("end-to-end MCP agent tools, resources, prompts, staging, and edits", (
       roots: ["/Archive"],
       readOnly: false,
       localStagingDir: dir,
+      indexDir: dir, cliPath: join(dir, "unused"), cliStatus: true, photoRoots: ["Photos/Timeline"], ocrDir: dir,
       httpAgentTools: true,
     };
     const { client } = createFakeClient(config);
@@ -568,11 +569,23 @@ describe("end-to-end MCP agent tools, resources, prompts, staging, and edits", (
         assert.ok(names.includes("search_files"));
         assert.ok(names.includes("search_content"));
         // Never expose login, trash, local disk staging, or writes over HTTP
-        for (const forbidden of ["login", "list_trash", "download_to_local", "write_file", "edit_file", "delete_file"]) {
+        assert.equal("ocr" in (tools.find(t => t.name === "read_file")?.inputSchema.properties ?? {}), false);
+        for (const forbidden of ["login", "list_trash", "list_file_versions", "read_file_version", "get_share_info",
+          "index_directory", "search_index", "get_backup_status", "list_photos", "download_to_local", "write_file", "edit_file", "delete_file"]) {
           assert.ok(!names.includes(forbidden), `HTTP must not expose ${forbidden}`);
         }
         const readRes = await model.callTool({ name: "read_file", arguments: { path: "/Archive/docs/note.md" } });
         assert.ok(JSON.stringify(readRes.content).includes("Hello world"));
+
+        // HTTP creates a fresh protocol server per request. Search cursors must still work.
+        const query = { path: "/Archive/docs", query: "e", max_files: 1 };
+        const first = await model.callTool({ name: "search_content", arguments: query });
+        assert.ok(first.structuredContent?.nextCursor);
+        const second = await model.callTool({
+          name: "search_content", arguments: { ...query, cursor: first.structuredContent.nextCursor },
+        });
+        assert.ok(!second.isError);
+        assert.equal(second.structuredContent?.nextCursor, undefined);
 
         client.readBytes = async () => { throw new Error("private service detail"); };
         const grep = await model.callTool({ name: "search_content", arguments: { path: "/Archive/docs", query: "Hello" } });

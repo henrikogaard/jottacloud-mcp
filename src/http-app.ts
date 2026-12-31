@@ -76,7 +76,11 @@ export function createHttpApp(
         res.status(405).end();
         return;
       }
-      const roConfig: AppConfig = { ...config, readOnly: true, localStagingDir: undefined };
+      const disconnect = new AbortController();
+      res.once("close", () => { if (!res.writableEnded) disconnect.abort(); });
+      const roConfig: AppConfig = {
+        ...config, readOnly: true, localStagingDir: undefined, ocrDir: undefined, indexDir: undefined, cliPath: undefined,
+      };
       const server = new McpServer(
         { name: "jottacloud-browser", version: "0.1.1" },
         {
@@ -88,6 +92,7 @@ export function createHttpApp(
       registerBrowser(server, client, roConfig);
       if (roConfig.httpAgentTools) {
         registerReadAgentTools(server, client, roConfig, {
+          disconnect: disconnect.signal,
           includeLogin: false,
           includeTrash: false,
           includeLocalStaging: false,

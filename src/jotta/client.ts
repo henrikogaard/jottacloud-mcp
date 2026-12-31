@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { link, lstat, mkdir, open, rename, stat, unlink } from "node:fs/promises";
+import { setTimeout as delayMs } from "node:timers/promises";
 import { dirname } from "node:path";
 import type { AppConfig } from "../config.js";
 import { decodeLoginToken } from "../auth/login-token.js";
@@ -10,6 +11,7 @@ import {
   parseJfsXml,
   parseListstreamXml,
   parseMountPoints,
+  parseVersions,
   parseUserDevices,
   withShareUrls,
   type JfsDevice,
@@ -127,6 +129,7 @@ export class JottaClient {
   private tokens?: StoredTokens;
   private username?: string;
   private liststreamCache = new Map<string, { fetchedAt: number; entries: JfsEntry[] }>();
+  private cacheGeneration = 0;
   private liststreamInFlight = new Map<string, Promise<JfsEntry[]>>();
   private totalCachedEntries = 0;
   private lastLockDirectoryChange?: bigint;
@@ -245,6 +248,7 @@ export class JottaClient {
   invalidateCache(): void {
     // Outstanding responses predate this mutation. Never reuse them for a
     // subsequent request or let them repopulate the invalidated cache.
+    this.cacheGeneration++;
     this.liststreamInFlight.clear();
     this.liststreamCache.clear();
     this.totalCachedEntries = 0;
@@ -290,11 +294,18 @@ export class JottaClient {
     this.totalCachedEntries += entries.length;
   }
 
-  async getNode(path: string, extraRoots: string[] = []): Promise<JfsNode> {
+  async getNode(path: string, extraRoots: string[] = [], signal?: AbortSignal): Promise<JfsNode> {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
-    const xml = await this.jfs("GET", mapping.jfsRelative);
+    const xml = await this.jfs("GET", mapping.jfsRelative, undefined, signal);
     return withShareUrls(parseJfsXml(xml, { devicePrefix: mapping.devicePrefix }), this.getUsername());
+  }
+
+  async listVersions(path: string, signal?: AbortSignal) {
+    await this.ensureReady();
+    const mapping = this.map(path);
+    const xml = await this.jfs("GET", mapping.jfsRelative, undefined, signal);
+    return parseVersions(xml);
   }
 
   async listMounts(device = this.config.device): Promise<string[]> {
@@ -350,7 +361,7 @@ export class JottaClient {
   async liststreamCached(
     path: string,
     extraRoots: string[] = [],
-    opts: { refresh?: boolean } = {},
+    opts: { refresh?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ entries: JfsEntry[]; cached: boolean }> {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
@@ -377,7 +388,7 @@ export class JottaClient {
       }
     }
 
-    if (!opts.refresh) {
+    if (!opts.refresh && !opts.signal) {
       const inflight = this.liststreamInFlight.get(cacheKey);
       if (inflight) {
         return { entries: await inflight, cached: false };
@@ -385,7 +396,7 @@ export class JottaClient {
     }
 
     const fetchPromise = (async () => {
-      const xml = await this.jfs("GET", mapping.jfsRelative, { mode: "liststream" });
+      const xml = await this.jfs("GET", mapping.jfsRelative, { mode: "liststream" }, opts.signal);
       const entries = parseListstreamXml(xml, {
         device: mapping.device,
         devicePrefix: mapping.devicePrefix,
@@ -394,6 +405,14 @@ export class JottaClient {
       return entries;
     })();
 
+    // An aborted caller must not cancel a sibling that shares a listing.
+    if (opts.signal) {
+      const generation = this.cacheGeneration;
+      const entries = await fetchPromise;
+      opts.signal.throwIfAborted();
+      if (generation === this.cacheGeneration) this.putCache(cacheKey, entries);
+      return { entries, cached: false };
+    }
     this.liststreamInFlight.set(cacheKey, fetchPromise);
     try {
       const entries = await fetchPromise;
@@ -416,6 +435,8 @@ export class JottaClient {
     range?: { start: number; end: number },
     extraRoots: string[] = [],
     maxCap?: number,
+    signal?: AbortSignal,
+    revision?: number,
   ): Promise<{ bytes: Buffer; mime?: string }> {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
@@ -427,14 +448,15 @@ export class JottaClient {
     if (range) {
       headers.Range = `bytes=${range.start}-${range.end}`;
     }
-    const res = await this.jfsResponse("GET", mapping.jfsRelative, { headers }, { mode: "bin" });
+    const res = await this.jfsResponse("GET", mapping.jfsRelative, { headers, signal },
+      revision === undefined ? { mode: "bin" } : { mode: "bin", revision: String(revision) });
     const mime = res.headers.get("content-type") ?? undefined;
     if (range && range.start > 0 && res.status === 200) {
       await res.body?.cancel();
       throw new JottaError("Server ignored the byte range; narrow the read to the file head.");
     }
     const cap = range ? Math.min(range.end - range.start + 1, limitCap) : limitCap;
-    const bytes = await readBoundedResponse(res, cap, false);
+    const bytes = await readBoundedResponse(res, cap, revision !== undefined);
     return { bytes, mime };
   }
 
@@ -442,10 +464,11 @@ export class JottaClient {
     path: string,
     size: ThumbnailSize = "WL",
     extraRoots: string[] = [],
+    signal?: AbortSignal,
   ): Promise<{ bytes: Buffer; mime?: string }> {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
-    const res = await this.jfsResponse("GET", mapping.jfsRelative, {}, { mode: "thumb", ts: size });
+    const res = await this.jfsResponse("GET", mapping.jfsRelative, { signal }, { mode: "thumb", ts: size });
     const mime = res.headers.get("content-type") ?? "image/jpeg";
     const bytes = await readBoundedResponse(res, this.config.limits.readMaxBytes, true);
     return { bytes, mime };
@@ -808,8 +831,9 @@ export class JottaClient {
     method: string,
     relativePath: string,
     query?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<string> {
-    const res = await this.jfsResponse(method, relativePath, {}, query);
+    const res = await this.jfsResponse(method, relativePath, { signal }, query);
     return (await readBoundedResponse(res, this.config.limits.searchListstreamMaxBytes, true)).toString("utf8");
   }
 
@@ -882,7 +906,8 @@ async function postToken(url: string, body: URLSearchParams): Promise<StoredToke
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) {
-    throw new JottaError(`Token request failed: HTTP ${res.status} ${await res.text()}`, res.status);
+    await res.body?.cancel().catch(() => undefined);
+    throw new JottaError(`Token request failed: HTTP ${res.status}`, res.status);
   }
   const json = (await res.json()) as TokenResponse;
   if (!json.access_token || !json.refresh_token) {
@@ -900,12 +925,15 @@ async function fetchWithRetry(url: string, init: RequestInit, attempts = 4): Pro
   const idempotent = method === "GET" || method === "HEAD";
   let last: Response | undefined;
   for (let i = 0; i < attempts; i++) {
-    last = await fetch(url, { ...init, signal: init.signal ?? AbortSignal.timeout(30_000) });
+    init.signal?.throwIfAborted();
+    const timeout = AbortSignal.timeout(30_000);
+    const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+    last = await fetch(url, { ...init, signal });
     const retryable = last.status === 429 || (idempotent ? last.status >= 500 : last.status === 503);
     if (!retryable || i === attempts - 1) return last;
     await last.body?.cancel().catch(() => undefined);
     const delay = Math.min(2000, 50 * 2 ** i);
-    await new Promise((r) => setTimeout(r, delay));
+    await delayMs(delay, undefined, { signal: init.signal ?? undefined });
   }
   return last!;
 }

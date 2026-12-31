@@ -1,5 +1,7 @@
 # MCP Storage Server Patterns
 
+> This design survey predates the current server. See the [agent tool guide](../docs/agent-capabilities.md) for implemented capabilities and [current research](05-full-jottacloud-capabilities.md) for proposed enhancements.
+
 ## Summary
 
 High-quality storage MCPs treat **tools as the primary agent surface** (list/read/write/search/mkdir/move/delete) and use **resources** as an optional, application-driven read path (URI → content), not as a substitute for mutation. The reference local server is `@modelcontextprotocol/server-filesystem` (path sandbox + Roots + tool annotations). The closest cloud analogue in the official family is `@modelcontextprotocol/server-gdrive` (search tool + `gdrive:///<file_id>` resources, read-only OAuth). Multi-cloud community servers (e.g. Silo MCP) add confirm gates, upload/download roots, size caps, and OS keyring credentials—patterns a Jottacloud MCP should copy.

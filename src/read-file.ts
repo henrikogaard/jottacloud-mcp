@@ -1,9 +1,13 @@
 import type { AppConfig } from "./config.js";
 import type { JottaClient, ThumbnailSize } from "./jotta/client.js";
 import { fileUri } from "./jotta/paths.js";
-import { detectDocumentFormat, extractDocumentText, type ExtractedFormat } from "./extract.js";
+import { detectDocumentFormat, extractDocumentText, type ExtractedFormat, type SourceSection } from "./extract.js";
+
+import { pdfOcr } from "./local-command.js";
 
 export type ReadFileOptions = {
+  signal?: AbortSignal;
+  ocr?: boolean;
   max_bytes?: number;
   head?: number;
   tail?: number;
@@ -27,6 +31,10 @@ export type ReadFilePayload = {
   mime?: string;
   size: number;
   md5?: string;
+  revision?: number;
+  sourceBytes?: number;
+  sections?: SourceSection[];
+  emptyPages?: number[];
   modified?: string;
   truncated: boolean;
   encoding: "utf8" | "base64";
@@ -140,7 +148,9 @@ export async function readFilePayload(
   opts: ReadFileOptions = {},
 ): Promise<ReadFilePayload> {
   const extra = opts.extraRoots ?? [];
-  const info = await client.getNode(path, extra);
+  opts.signal?.throwIfAborted();
+  const info = await client.getNode(path, extra, opts.signal);
+  opts.signal?.throwIfAborted();
   if (info.kind !== "file") {
     throw new Error(`${path} is a directory`);
   }
@@ -156,6 +166,7 @@ export async function readFilePayload(
     path: info.path || path,
     uri,
     md5: info.md5,
+    revision: info.revision,
     modified: info.modified,
     size,
   };
@@ -174,7 +185,9 @@ export async function readFilePayload(
 
   // Document text extraction (PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP).
   const docFormat = opts.extract_text !== false ? detectDocumentFormat(info.name, info.mime) : undefined;
+  if (opts.ocr && docFormat !== "pdf") throw new Error("OCR requires PDF text extraction.");
   if (docFormat) {
+    const ocr = opts.ocr ? pdfOcr(config, opts.signal) : undefined;
     if (knownSize !== undefined && knownSize > config.limits.extractMaxBytes) {
       throw new Error(
         `Document is too large for inline text extraction (${knownSize} > ${config.limits.extractMaxBytes} bytes). Use download_to_local if configured.`,
@@ -185,6 +198,7 @@ export async function readFilePayload(
       knownSize !== undefined ? { start: 0, end: knownSize - 1 } : { start: 0, end: config.limits.extractMaxBytes - 1 },
       extra,
       config.limits.extractMaxBytes,
+      opts.signal,
     );
     const extracted = await extractDocumentText(bytes, {
       name: info.name,
@@ -193,6 +207,8 @@ export async function readFilePayload(
       startPage: opts.start_page,
       endPage: opts.end_page,
       sheet: opts.sheet,
+      signal: opts.signal,
+      ocr,
     });
     return {
       ...base,
@@ -202,6 +218,9 @@ export async function readFilePayload(
       encoding: "utf8",
       content: extracted.text,
       extractedFrom: extracted.format,
+      sections: extracted.sections,
+      emptyPages: extracted.emptyPages,
+      sourceBytes: bytes.length,
       totalPages: extracted.totalPages,
       startPage: extracted.startPage,
       endPage: extracted.endPage,
@@ -222,7 +241,7 @@ export async function readFilePayload(
   ) {
     const thumbSize: ThumbnailSize = "WL";
     try {
-      const thumb = await client.readThumbnail(path, thumbSize, extra);
+      const thumb = await client.readThumbnail(path, thumbSize, extra, opts.signal);
       if (thumb.bytes.length > cap) throw new Error("Thumbnail exceeds the requested byte limit");
       return {
         ...base,
@@ -235,6 +254,7 @@ export async function readFilePayload(
         thumbnailSize: thumbSize,
       };
     } catch {
+      opts.signal?.throwIfAborted();
       // Fall through to standard bounded read if thumbnail isn't available.
     }
   }
@@ -257,7 +277,7 @@ export async function readFilePayload(
     let more = true;
     while (offset < scanLimit) {
       const length = Math.min(config.limits.readMaxBytes, scanLimit - offset);
-      const result = await client.readBytes(path, { start: offset, end: offset + length - 1 }, extra);
+      const result = await client.readBytes(path, { start: offset, end: offset + length - 1 }, extra, undefined, opts.signal);
       const bytes = result.bytes;
       mime ??= result.mime;
       if (!offset && !looksText(mime, bytes, true)) {
@@ -355,8 +375,9 @@ export async function readFilePayload(
     end = knownSize !== undefined ? Math.min(knownSize - 1, len - 1) : len - 1;
   }
 
-  const { bytes, mime } = await client.readBytes(path, { start, end }, extra, readLimit);
+  const { bytes, mime } = await client.readBytes(path, { start, end }, extra, readLimit, opts.signal);
   const actualSize = knownSize ?? start + bytes.length;
+  const windowMetadata = { ...base, sourceBytes: bytes.length };
   const rawEnd = start + bytes.length;
   const hasMoreAtEnd = knownSize !== undefined ? rawEnd < knownSize : bytes.length >= end - start + 1;
 
@@ -370,7 +391,7 @@ export async function readFilePayload(
     }
     const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     return {
-      ...base,
+      ...windowMetadata,
       size: actualSize,
       mime: info.mime ?? mime,
       truncated: start > 0 || hasMoreAtEnd,
@@ -403,7 +424,7 @@ export async function readFilePayload(
           : undefined;
     const truncated = start > 0 || nextOffset !== undefined;
     return {
-      ...base,
+      ...windowMetadata,
       size: actualSize,
       mime: info.mime ?? mime,
       truncated,
@@ -417,7 +438,7 @@ export async function readFilePayload(
 
   const nextOffset = hasMoreAtEnd ? rawEnd : undefined;
   return {
-    ...base,
+    ...windowMetadata,
     size: actualSize,
     mime: info.mime ?? mime,
     truncated: start > 0 || nextOffset !== undefined,

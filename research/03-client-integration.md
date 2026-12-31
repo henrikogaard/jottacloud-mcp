@@ -1,5 +1,7 @@
 # Client Integration (Claude, Codex, Cursor)
 
+> This earlier client survey uses example package names and credentials. For this server, use the [current setup and sign-in instructions](../README.md#setup) and the [private HTTP guide](../docs/chatgpt-integration.md).
+
 ## Summary
 
 End users configure a local Jottacloud MCP server differently per client, but the **stdio shape is the same idea everywhere**: a named server entry with a launch `command`, optional `args`, and secrets in `env` (never committed). Remote/streamable-HTTP is also first-class in Claude Code, Codex, and Cursor; Claude Desktop/web “custom connectors” are a separate remote path brokered by Anthropic’s cloud.
