@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { loadConfig } from "../src/config.ts";
 import { assertSafeRegex, buildDirectoryTree, compileGlob, searchContent, searchFiles, sortEntries } from "../src/search.ts";
-import type { JfsEntry, JfsNode } from "../src/jotta/xml.ts";
+import { parseListstreamXml, type JfsEntry, type JfsNode } from "../src/jotta/xml.ts";
 import { buildZip } from "./helpers.ts";
 
 const config = {
@@ -58,7 +58,7 @@ const sampleEntries: JfsEntry[] = [
   },
 ];
 
-function createStubClient() {
+function createStubClient(entries = sampleEntries) {
   const docxBytes = buildZip([
     {
       name: "word/document.xml",
@@ -89,25 +89,25 @@ function createStubClient() {
     extraRootsFor: () => [],
     liststream: async () => {
       liststreamCalls += 1;
-      return sampleEntries;
+      return entries;
     },
     liststreamCached: async (_path: string, _extra?: string[], opts?: { refresh?: boolean }) => {
       if (opts?.refresh || liststreamCalls === 0) {
         liststreamCalls += 1;
-        return { entries: sampleEntries, cached: false };
+        return { entries, cached: false };
       }
-      return { entries: sampleEntries, cached: true };
+      return { entries, cached: true };
     },
     getNode: async (path: string): Promise<JfsNode> => {
-      const found = sampleEntries.find((e) => e.path === path && e.kind === "file");
+      const found = entries.find((e) => e.path === path && e.kind === "file");
       if (found && found.kind === "file") {
         const buf = fileContents[path]?.bytes;
         return { ...found, kind: "file", size: buf ? buf.length : found.size };
       }
-      const folders = sampleEntries.filter(
+      const folders = entries.filter(
         (e) => e.kind === "folder" && e.path.startsWith(`${path}/`) && !e.path.slice(path.length + 1).includes("/"),
       );
-      const files = sampleEntries.filter(
+      const files = entries.filter(
         (e) => e.kind === "file" && e.path.startsWith(`${path}/`) && !e.path.slice(path.length + 1).includes("/"),
       );
       return { kind: "folder", name: path.split("/").pop() ?? "root", path, folders, files };
@@ -118,6 +118,22 @@ function createStubClient() {
       const slice = range ? entry.bytes.subarray(range.start, range.end + 1) : entry.bytes;
       return { bytes: Buffer.from(slice), mime: entry.mime };
     },
+  };
+}
+
+function textClient(text: string, size = Buffer.byteLength(text)) {
+  const bytes = Buffer.from(text);
+  return {
+    ...createStubClient([{ kind: "file", name: "test.txt", path: "/Archive/test.txt", size }]),
+    readBytes: async (
+      _path: string,
+      range?: { start: number; end: number },
+      _extra?: string[],
+      cap = config.limits.readMaxBytes,
+    ) => ({
+      bytes: bytes.subarray(range?.start ?? 0, Math.min((range?.end ?? bytes.length) + 1, cap)),
+      mime: "text/plain",
+    }),
   };
 }
 
@@ -176,6 +192,61 @@ describe("search, directory tree, and content grep", () => {
     assert.ok(!notesFolder?.children?.some((c) => c.name === "deleted-old.md"));
   });
 
+  it("finds explicit and implied folders once, without reviving deleted paths or leaking siblings", async () => {
+    const client = createStubClient(parseListstreamXml(`<liststream>
+      <folder><path>/Archive/docs</path></folder>
+      <folder><path>/Archive/docs/empty</path></folder>
+      <folder><path>/Archive/docs/projects</path><modified>2026-09-30-T00:00:00Z</modified></folder>
+      <folder deleted="true"><path>/Archive/docs/old</path></folder>
+      <file><path>/Archive/docs/old/hidden</path><filename>hidden.md</filename></file>
+      <file deleted="true"><path>/Archive/docs/deleted</path><filename>gone.md</filename></file>
+      <file><path>/Archive/docs/projects/2026/notes</path><filename>a.txt</filename></file>
+      <file><path>/Archive/docs/projects/2026/notes</path><filename>b.txt</filename></file>
+      <file><path>/Archive/docs-extra/private</path><filename>c.txt</filename></file>
+    </liststream>`));
+    const path = "/Archive/docs";
+    const folders = await searchFiles(client, config, { path, kind: "folder" });
+    assert.deepEqual(folders.matches.map((m) => m.path).sort(), [
+      "/Archive/docs/empty", "/Archive/docs/projects", "/Archive/docs/projects/2026", "/Archive/docs/projects/2026/notes",
+    ]);
+    assert.equal(folders.matches.find((f) => f.name === "projects")?.modified, "2026-09-30T00:00:00Z");
+    const tree = await buildDirectoryTree(client, config, { path, include_files: false, max_depth: 3 });
+    assert.deepEqual(tree.tree.children?.map((n) => n.name), ["empty", "projects"]);
+    assert.equal(tree.tree.children?.[1]?.children?.[0]?.children?.[0]?.name, "notes");
+    assert.equal(tree.truncated, false);
+    const files = await searchFiles(client, config, { path, kind: "file" });
+    assert.equal(files.totalMatches, 2);
+    const withDeleted = await searchFiles(client, config, { path, include_deleted: true });
+    assert.ok(withDeleted.matches.some((m) => m.name === "old" && m.deleted));
+    assert.ok(withDeleted.matches.some((m) => m.name === "gone.md" && m.deleted));
+  });
+
+  it("reports the next visible level when depth cuts off a liststream or walk", async () => {
+    for (const method of ["liststream", "walk"]) {
+      const client = createStubClient();
+      if (method === "walk") {
+        client.liststreamCached = async () => { throw new Error("No stream"); };
+        const getNode = client.getNode;
+        client.getNode = async (path) => {
+          assert.notEqual(path, "/Archive/node_modules");
+          return getNode(path);
+        };
+      }
+      const opts = { max_depth: 1, exclude: ["node_modules", "*.docx", "*.pdf"] };
+      const tree = await buildDirectoryTree(client, config, opts);
+      assert.equal(tree.method, method);
+      assert.equal(tree.truncated, true);
+      assert.equal(tree.entriesReturned, 2);
+      const notes = tree.tree.children?.find((n) => n.name === "notes");
+      assert.equal(notes?.truncated, true);
+      assert.equal(notes?.childCount, 1);
+      assert.equal(notes?.children, undefined);
+      assert.equal(tree.tree.children?.find((n) => n.name === "2026")?.truncated, undefined);
+      const foldersOnly = await buildDirectoryTree(client, config, { ...opts, include_files: false });
+      assert.equal(foldersOnly.truncated, false);
+    }
+  });
+
   it("greps text files and optionally extracted DOCX documents with context lines", async () => {
     const client = createStubClient();
     const textOnly = await searchContent(client, config, {
@@ -196,6 +267,51 @@ describe("search, directory tree, and content grep", () => {
     });
     assert.equal(withDocs.matches.length, 2);
     assert.ok(withDocs.matches.some((m) => m.path === "/Archive/notes/spec.docx"));
+  });
+
+  it("searches the requested byte budget and returns an excerpt around late literal matches", async () => {
+    const prefix = ("x".repeat(4095) + "\n").repeat(129);
+    const text = prefix + "y".repeat(9000) + "Needle" + "z".repeat(900);
+    const result = await searchContent(textClient(text), config, {
+      path: "/Archive", query: "needle", max_file_bytes: Buffer.byteLength(text),
+    });
+    assert.equal(result.truncated, false);
+    assert.equal(result.matches.length, 1);
+    assert.equal(result.matches[0]?.line, 130);
+    assert.match(result.matches[0]!.text, /Needle/);
+    assert.ok(result.matches[0]!.text.length <= 400);
+  });
+
+  it("locates the original text when case folding expands characters before a match", async () => {
+    const text = "İ".repeat(1000) + "MATCH" + "x".repeat(2000);
+    const result = await searchContent(textClient(text), config, { path: "/Archive", query: "match" });
+    assert.match(result.matches[0]!.text, /MATCH/);
+  });
+
+  it("skips oversized regex lines without matching an artificial line end and reports incompleteness", async () => {
+    const result = await searchContent(textClient("a".repeat(8192) + "b\n" + "x".repeat(500) + "a"), config, {
+      path: "/Archive", query: "a$", regex: true,
+    });
+    assert.equal(result.truncated, true);
+    assert.equal(result.regexLinesSkipped, 1);
+    assert.deepEqual(result.matches.map((m) => m.line), [2]);
+    assert.match(result.matches[0]!.text, /a$/);
+  });
+
+  it("marks partial file reads and per-file errors incomplete and sanitizes only when requested", async () => {
+    const opts = { path: "/Archive", query: "match" };
+    const partial = await searchContent(textClient("match", 100), config, opts);
+    assert.equal(partial.truncated, true);
+    assert.equal(partial.matches.length, 1);
+    const client = textClient("match");
+    client.readBytes = async () => { throw new Error("private upstream detail"); };
+    const local = await searchContent(client, config, opts);
+    assert.equal(local.truncated, true);
+    assert.equal(local.errors?.[0]?.error, "private upstream detail");
+    const http = await searchContent(client, config, { ...opts, sanitizeErrors: true });
+    assert.equal(http.truncated, true);
+    assert.equal(http.errors?.[0]?.error, "Unable to read this file.");
+    assert.doesNotMatch(JSON.stringify(http), /private upstream detail/);
   });
 
   it("sorts entries by modified date descending and size descending", () => {

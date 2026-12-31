@@ -195,9 +195,10 @@ export function toAgentPath(rawPath: string, filename?: string, opts?: ParsePath
   return withDevicePrefix(p.startsWith("/") ? p : `/${p}`, opts?.devicePrefix);
 }
 
-function mapListstreamFile(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry {
-  const filename = text(raw.filename) ?? attr(raw, "name") ?? "unknown";
-  const folder = text(raw.path) ?? "";
+function mapListstreamFile(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry | undefined {
+  const filename = text(raw.filename) ?? attr(raw, "name");
+  const folder = text(raw.path);
+  if (!folder || !filename || filename.includes("/") || filename === "." || filename === "..") return;
   const path = toAgentPath(folder, filename, opts);
   return {
     kind: "file",
@@ -214,13 +215,21 @@ function mapListstreamFile(raw: Record<string, unknown>, opts?: ParsePathOptions
   };
 }
 
-function mapListstreamFolder(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry {
-  const name = text(raw.name) ?? attr(raw, "name") ?? "folder";
-  const folder = text(raw.path) ?? "";
+function mapListstreamFolder(raw: Record<string, unknown>, opts?: ParsePathOptions): JfsEntry | undefined {
+  const rawPath = text(raw.path);
+  if (!rawPath) return;
+  // In mode=liststream, <path> already identifies the folder. Some listings
+  // instead give the parent path and a separate name.
+  const path = toAgentPath(rawPath, undefined, opts).replace(/\/+$/, "");
+  const basename = path.slice(path.lastIndexOf("/") + 1);
+  const name = text(raw.name) || attr(raw, "name") || basename;
+  if (!name || name.includes("/") || name === "." || name === "..") return;
   return {
     kind: "folder",
     name,
-    path: toAgentPath(folder, name, opts),
+    path: name === basename ? path : `${path}/${name}`,
+    modified: normalizeJfsTimestamp(text(raw.modified)),
+    created: normalizeJfsTimestamp(text(raw.created)),
     deleted: attr(raw, "deleted") != null,
   };
 }
@@ -236,13 +245,27 @@ export function parseListstreamXml(xmlText: string, opts?: ParsePathOptions): Jf
   const inner = stripped.replace(/^<\?xml[^?]*\?>/i, "").trim();
   const wrapped = `<liststream>${inner}</liststream>`;
   const data = parser.parse(wrapped) as Record<string, unknown>;
-  throwIfJfsError(data);
-
-  const root = (data.liststream ?? data) as Record<string, unknown>;
-  throwIfJfsError(root);
-
-  const files = asArray(root.file).map((item) => mapListstreamFile(item as Record<string, unknown>, opts));
-  const folders = asArray(root.folder).map((item) => mapListstreamFolder(item as Record<string, unknown>, opts));
+  const files: JfsEntry[] = [];
+  const folders: JfsEntry[] = [];
+  const visit = (container: Record<string, unknown>): void => {
+    throwIfJfsError(container);
+    for (const [tag, value] of Object.entries(container)) {
+      for (const item of asArray(value)) {
+        if (!item || typeof item !== "object") continue;
+        const node = item as Record<string, unknown>;
+        if (tag === "file") {
+          const file = mapListstreamFile(node, opts);
+          if (file) files.push(file);
+        } else if (tag === "folder") {
+          const folder = mapListstreamFolder(node, opts);
+          if (folder) folders.push(folder);
+        } else {
+          visit(node);
+        }
+      }
+    }
+  };
+  visit(data);
   return [...folders, ...files];
 }
 

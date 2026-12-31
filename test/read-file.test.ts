@@ -147,3 +147,62 @@ it("percent-encodes ? and # in JFS paths to prevent query-string injection", asy
     globalThis.fetch = prev;
   }
 });
+
+function textFixture(text: string) {
+  const raw = Buffer.from(text);
+  return {
+    extraRootsFor: () => [],
+    getNode: async (path: string) => ({ kind: "file" as const, name: "test.txt", size: raw.length, path, mime: "text/plain" }),
+    readBytes: async (_path: string, range?: { start: number; end: number }) => ({
+      bytes: range ? raw.subarray(range.start, range.end + 1) : raw,
+    }),
+  };
+}
+
+it("never replaces a multibyte character when a tiny byte window cannot fit it", async () => {
+  const config = loadConfig();
+  for (const max_bytes of [1, 2, 3]) {
+    await assert.rejects(readFilePayload(textFixture("🚀!"), config, "/Archive/test.txt", { max_bytes }), /at least 4/);
+  }
+  const first = await readFilePayload(textFixture("a🚀b"), config, "/Archive/test.txt", { max_bytes: 2 });
+  assert.equal(first.content, "a");
+  assert.equal(first.nextOffset, 1);
+});
+
+it("finds later lines across byte windows without splitting CRLF or Unicode", async () => {
+  const config = loadConfig();
+  const path = "/Archive/test.txt";
+  const stub = textFixture("old\n".repeat(131_072) + "second\r\nthird");
+  const late = await readFilePayload(stub, config, path, { start_line: 131_073, end_line: 131_073 });
+  assert.equal(late.content, "second");
+  assert.equal(late.hasMoreLines, true);
+  config.limits.readMaxBytes = 8;
+  const split = textFixture("1234567\r\nhi🚀\r\nlast");
+  const result = await readFilePayload(split, config, path, { start_line: 2, end_line: 2 });
+  assert.equal(result.content, "hi🚀");
+  assert.equal(result.endLine, 2);
+  const partial = await readFilePayload(split, config, path, { start_line: 2, max_bytes: 4 });
+  assert.equal(partial.content, "hi");
+  assert.equal(partial.partialLine, true);
+  assert.equal(partial.nextOffset, 11);
+  config.limits.extractMaxBytes = 12;
+  await assert.rejects(readFilePayload(split, config, path, { start_line: 3 }), /scan limit/);
+});
+
+it("respects a caller's byte cap even for thumbnail fallbacks", async () => {
+  const stub = {
+    ...textFixture("0123456789"),
+    getNode: async (path: string) => ({ kind: "file" as const, name: "image.jpg", path, size: 10, mime: "image/jpeg" }),
+    readThumbnail: async () => ({ bytes: Buffer.alloc(8) }),
+    readBytes: async () => ({ bytes: Buffer.from([0xff, 0xd8]) }),
+  };
+  const result = await readFilePayload(stub, loadConfig(), "/Archive/image.jpg", { max_bytes: 2 });
+  assert.equal(result.thumbnail, undefined);
+  assert.equal(result.bytesRead, 2);
+});
+
+it("rejects a stalled range instead of returning the same nextOffset forever", async () => {
+  const stub = { ...textFixture("changed"), readBytes: async () => ({ bytes: Buffer.alloc(0) }) };
+  await assert.rejects(readFilePayload(stub, loadConfig(), "/Archive/test.txt"), /empty byte range/);
+  await assert.rejects(readFilePayload(stub, loadConfig(), "/Archive/test.txt", { start_line: 2 }), /incomplete/);
+});

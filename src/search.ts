@@ -33,7 +33,8 @@ export type SearchClient = Pick<
 const MAX_GLOB_LENGTH = 256;
 const MAX_BRACE_ALTS = 16;
 const MAX_REGEX_LENGTH = 128;
-const MAX_LINE_SCAN_CHARS = 8_192;
+const MAX_REGEX_LINE_CHARS = 8_192;
+const MAX_EXCERPT_CHARS = 400;
 
 const DEFAULT_TEXT_EXTENSIONS = new Set([
   "txt",
@@ -226,10 +227,30 @@ function matchSegments(patSegs: string[], pathSegs: string[]): boolean {
 function isWithinSubtree(entryPath: string, startPath: string, roots: string[]): boolean {
   try {
     const normalized = assertAllowedPath(entryPath, roots);
-    return normalized === startPath || normalized.startsWith(`${startPath}/`);
+    return entryPath === normalized && normalized.startsWith(`${startPath}/`);
   } catch {
     return false;
   }
+}
+
+// JFS can omit populated folders from liststream. Infer ancestors inside the
+// requested subtree before filtering on kind, retaining explicit folder metadata.
+function withParentFolders(entries: JfsEntry[], start: string, maxDepth = Infinity): JfsEntry[] {
+  const folders = new Map<string, JfsEntry>();
+  const files: JfsEntry[] = [];
+  for (const entry of entries) {
+    const parts = entry.path.slice(start.length + 1).split("/");
+    let path = start;
+    for (let i = 0; i < parts.length - 1 && i < maxDepth; i++) {
+      const name = parts[i]!;
+      path += `/${name}`;
+      if (!folders.has(path)) folders.set(path, { kind: "folder", name, path });
+    }
+    if (parts.length > maxDepth) continue;
+    if (entry.kind === "folder") folders.set(entry.path, entry);
+    else files.push(entry);
+  }
+  return [...folders.values(), ...files];
 }
 
 export async function collectSubtree(
@@ -237,7 +258,12 @@ export async function collectSubtree(
   config: AppConfig,
   startInput: string,
   extraRoots: string[] = [],
-  opts: { refresh?: boolean; includeDeleted?: boolean; maxDepth?: number } = {},
+  opts: {
+    refresh?: boolean;
+    includeDeleted?: boolean;
+    maxDepth?: number;
+    exclude?: string[];
+  } = {},
 ): Promise<{
   start: string;
   entries: JfsEntry[];
@@ -247,9 +273,11 @@ export async function collectSubtree(
 }> {
   const allowedRoots = extraRoots.length ? [...config.roots, ...extraRoots] : config.roots;
   const start = assertAllowedPath(startInput, allowedRoots);
+  const excludeMatchers = (opts.exclude ?? []).map((p) => compileGlob(p));
+  const included = (entry: JfsEntry) =>
+    !excludeMatchers.some((fn) => fn(entry.path.slice(start.length + 1), entry.name));
   const filterEntry = (entry: JfsEntry): boolean => {
     if (!opts.includeDeleted && entry.deleted) return false;
-    if (entry.path === start) return false;
     return isWithinSubtree(entry.path, start, allowedRoots);
   };
 
@@ -257,9 +285,23 @@ export async function collectSubtree(
     const loaded = client.liststreamCached
       ? await client.liststreamCached(start, extraRoots, { refresh: opts.refresh })
       : { entries: await client.liststream(start, extraRoots), cached: false };
+    const deletedFolders = new Set(
+      opts.includeDeleted ? [] : loaded.entries.filter((e) => e.kind === "folder" && e.deleted).map((e) => e.path),
+    );
+    const visible = loaded.entries.filter((entry) => {
+      if (!filterEntry(entry)) return false;
+      if (deletedFolders.size) {
+        // Some descendants have no deletion flag of their own.
+        for (let end = entry.path.lastIndexOf("/"); end >= start.length; end = entry.path.lastIndexOf("/", end - 1)) {
+          if (deletedFolders.has(entry.path.slice(0, end))) return false;
+        }
+      }
+      return true;
+    });
+    const entries = withParentFolders(visible, start, opts.maxDepth);
     return {
       start,
-      entries: loaded.entries.filter(filterEntry),
+      entries: excludeMatchers.length ? entries.filter(included) : entries,
       method: "liststream",
       cached: loaded.cached,
       truncated: false,
@@ -282,7 +324,7 @@ export async function collectSubtree(
         if (filterEntry(node)) entries.push(node);
         continue;
       }
-      const children = [...node.folders, ...node.files].filter(filterEntry);
+      const children = [...node.folders, ...node.files].filter((entry) => filterEntry(entry) && included(entry));
       entries.push(...children);
       if (opts.maxDepth === undefined || depth + 1 < opts.maxDepth) {
         for (const child of children) {
@@ -453,71 +495,36 @@ export async function buildDirectoryTree(
   const maxDepth = Math.max(1, Math.min(opts.max_depth ?? 3, config.limits.treeMaxDepth));
   const maxEntries = Math.max(1, Math.min(opts.max_entries ?? 200, config.limits.treeMaxEntries));
   const includeFiles = opts.include_files !== false;
-  const excludeMatchers = (opts.exclude ?? []).map((p) => compileGlob(p));
 
   const { start, entries, method, cached, truncated: sourceTruncated } = await collectSubtree(
     client,
     config,
     startInput,
     [],
-    { refresh: opts.refresh, maxDepth },
+    // Inspect one additional level so depth-limited folders can report visible children.
+    { refresh: opts.refresh, maxDepth: maxDepth + 1, exclude: opts.exclude },
   );
 
-  const folderMap = new Map<string, TreeNode>();
   const childrenByParent = new Map<string, Map<string, JfsEntry>>();
 
   const rootName = start.split("/").filter(Boolean).pop() ?? start;
-  folderMap.set(start, {
+  const root: TreeNode = {
     kind: "folder",
     name: rootName,
     path: start,
     uri: fileUri(start),
     children: [],
-  });
-
-  const ensureChild = (parentPath: string, entry: JfsEntry) => {
-    let bucket = childrenByParent.get(parentPath);
-    if (!bucket) {
-      bucket = new Map();
-      childrenByParent.set(parentPath, bucket);
-    }
-    const existing = bucket.get(entry.path);
-    if (!existing || (existing.kind === "folder" && entry.kind === "folder")) {
-      bucket.set(entry.path, entry);
-    }
   };
 
   for (const entry of entries) {
     if (!includeFiles && entry.kind === "file") continue;
-    const rel = entry.path.startsWith(`${start}/`) ? entry.path.slice(start.length + 1) : "";
-    if (!rel) continue;
-    const segs = rel.split("/").filter(Boolean);
-    if (segs.length === 0) continue;
-
-    let excluded = false;
-    let curRel = "";
-    for (const seg of segs) {
-      curRel = curRel ? `${curRel}/${seg}` : seg;
-      if (excludeMatchers.some((fn) => fn(curRel, seg))) {
-        excluded = true;
-        break;
-      }
+    const parent = entry.path.slice(0, entry.path.lastIndexOf("/"));
+    let bucket = childrenByParent.get(parent);
+    if (!bucket) {
+      bucket = new Map();
+      childrenByParent.set(parent, bucket);
     }
-    if (excluded) continue;
-
-    let parent = start;
-    for (let d = 0; d < segs.length - 1 && d < maxDepth; d++) {
-      const seg = segs[d]!;
-      const folderPath = `${parent}/${seg}`.replace(/\/+/g, "/");
-      ensureChild(parent, { kind: "folder", name: seg, path: folderPath });
-      parent = folderPath;
-    }
-
-    if (segs.length <= maxDepth) {
-      const parentPath =
-        segs.length === 1 ? start : `${start}/${segs.slice(0, -1).join("/")}`.replace(/\/+/g, "/");
-      ensureChild(parentPath, entry);
-    }
+    bucket.set(entry.path, entry);
   }
 
   let emitted = 0;
@@ -562,7 +569,6 @@ export async function buildDirectoryTree(
     return out;
   };
 
-  const root = folderMap.get(start)!;
   root.children = populate(start, 1);
 
   return {
@@ -589,6 +595,7 @@ export type ContentSearchOptions = {
   max_matches?: number;
   context_lines?: number;
   refresh?: boolean;
+  sanitizeErrors?: boolean;
 };
 
 export type ContentMatch = {
@@ -715,6 +722,7 @@ export async function searchContent(
 
   const matches: ContentMatch[] = [];
   let filesScanned = 0;
+  let regexLinesSkipped = 0;
   const errors: { path: string; error: string }[] = [];
 
   let cursor = 0;
@@ -731,10 +739,12 @@ export async function searchContent(
         const isDoc = detectDocumentFormat(file.name, file.mime) !== undefined;
         const payload = await readFilePayload(client, config, file.path, {
           max_bytes: maxFileBytes,
+          searchMaxBytes: maxFileBytes,
           extract_text: Boolean(opts.include_documents && isDoc),
           thumbnail: false,
         });
         filesScanned += 1;
+        if (payload.truncated) truncated = true;
         if (payload.encoding !== "utf8") {
           filesSkipped += 1;
           continue;
@@ -742,8 +752,14 @@ export async function searchContent(
         const lines = payload.content.split(/\r?\n/);
         for (let i = 0; i < lines.length; i++) {
           const rawLine = lines[i]!;
-          const scanWindow = rawLine.length > MAX_LINE_SCAN_CHARS ? rawLine.slice(0, MAX_LINE_SCAN_CHARS) : rawLine;
-          if (!matcher(scanWindow)) continue;
+          // Clipping a line can manufacture a match for an end anchor.
+          if (opts.regex && (rawLine.length > MAX_REGEX_LINE_CHARS || (payload.truncated && i === lines.length - 1))) {
+            regexLinesSkipped += 1;
+            truncated = true;
+            continue;
+          }
+          const hit = matcher(rawLine);
+          if (!hit) continue;
           if (matches.length >= maxMatches) {
             truncated = true;
             break;
@@ -752,16 +768,20 @@ export async function searchContent(
             path: file.path,
             uri: fileUri(file.path),
             line: i + 1,
-            text: rawLine.slice(0, 400),
+            text: excerpt(rawLine, hit.index, hit.length),
           };
           if (contextLines > 0) {
-            match.before = lines.slice(Math.max(0, i - contextLines), i).map((l) => l.slice(0, 400));
-            match.after = lines.slice(i + 1, i + 1 + contextLines).map((l) => l.slice(0, 400));
+            match.before = lines.slice(Math.max(0, i - contextLines), i).map((l) => excerpt(l));
+            match.after = lines.slice(i + 1, i + 1 + contextLines).map((l) => excerpt(l));
           }
           matches.push(match);
         }
       } catch (err) {
-        errors.push({ path: file.path, error: err instanceof Error ? err.message : String(err) });
+        truncated = true;
+        const error = opts.sanitizeErrors
+          ? "Unable to read this file."
+          : err instanceof Error ? err.message : String(err);
+        errors.push({ path: file.path, error });
       }
     }
   };
@@ -775,6 +795,7 @@ export async function searchContent(
     cached,
     filesScanned,
     filesSkipped,
+    regexLinesSkipped,
     candidateFiles: ordered.length,
     truncated,
     matches,
@@ -782,13 +803,39 @@ export async function searchContent(
   };
 }
 
-function buildLineMatcher(query: string, useRegex: boolean, caseSensitive: boolean): (line: string) => boolean {
+function excerpt(line: string, index = 0, length = 0): string {
+  if (line.length <= MAX_EXCERPT_CHARS) return line;
+  const before = Math.max(0, Math.floor((MAX_EXCERPT_CHARS - length) / 2));
+  const start = Math.max(0, Math.min(index - before, line.length - MAX_EXCERPT_CHARS));
+  return line.slice(start, start + MAX_EXCERPT_CHARS).replace(/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/g, "");
+}
+
+function buildLineMatcher(query: string, useRegex: boolean, caseSensitive: boolean) {
   if (useRegex) {
     assertSafeRegex(query);
     const flags = caseSensitive ? "" : "i";
     const re = new RegExp(query, flags);
-    return (line: string) => re.test(line);
+    return (line: string) => {
+      const hit = re.exec(line);
+      return hit && { index: hit.index, length: hit[0].length };
+    };
   }
   const needle = caseSensitive ? query : query.toLowerCase();
-  return (line: string) => (caseSensitive ? line : line.toLowerCase()).includes(needle);
+  return (line: string) => {
+    const haystack = caseSensitive ? line : line.toLowerCase();
+    const index = haystack.indexOf(needle);
+    if (index < 0) return null;
+    if (haystack.length === line.length) return { index, length: needle.length };
+
+    // Lowercasing can expand a character (e.g. İ). Map the hit back to the
+    // original string before slicing an excerpt.
+    let original = 0;
+    let folded = 0;
+    for (const char of line) {
+      folded += char.toLowerCase().length;
+      if (folded > index) break;
+      original += char.length;
+    }
+    return { index: original, length: needle.length };
+  };
 }

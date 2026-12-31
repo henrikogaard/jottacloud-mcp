@@ -1,9 +1,11 @@
 import { build } from "esbuild";
+import { copyPdfAssets, pdfDefines, pdfNotice } from "./pdf-assets.mjs";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const pkg = JSON.parse(await readFile(resolve(root, "package.json"), "utf8"));
+await copyPdfAssets();
 const metadata = {
   name: "jottacloud",
   version: pkg.version,
@@ -23,6 +25,8 @@ for (const host of ["claude", "openai"]) {
     platform: "node",
     format: "esm",
     target: "node20",
+    define: pdfDefines,
+    footer: { js: pdfNotice },
     banner: {
       js: "import { createRequire as _createRequire } from 'node:module'; const require = _createRequire(import.meta.url);",
     },

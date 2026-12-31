@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -87,4 +87,60 @@ describe("multi-process token refresh coordination", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+});
+
+it("keeps live lock holders exclusive, even when the stale timeout has elapsed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "jotta-exclusive-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "test.json");
+  const store = () => new TokenStore(path, { staleLockMs: 0 });
+  let busy = false;
+  await Promise.all(Array.from({ length: 8 }, () => store().withLock(async () => {
+    assert.equal(busy, false);
+    busy = true;
+    await new Promise((resolve) => setTimeout(resolve, 18));
+    busy = false;
+  })));
+  await assert.rejects(store().withLock(async () => { throw new Error("failed action"); }), /failed action/);
+  await store().withLock(async () => assert.equal(busy, false));
+});
+
+it("exchanges one login token only once when clients bootstrap together", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "jotta-bootstrap-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const config = {
+    ...loadConfig(),
+    tokenStorePath: join(dir, "test.json"),
+    loginToken: Buffer.from(JSON.stringify({ username: "u", auth_token: "test" })).toString("base64url"),
+  };
+  let logins = 0;
+  t.mock.method(globalThis, "fetch", async (input: unknown) => {
+    if (String(input).endsWith("/token")) {
+      logins++;
+      return Response.json({ access_token: "test", refresh_token: "example", expires_in: 3600 });
+    }
+    return Response.json({ username: "u" });
+  });
+  const clients = [new JottaClient(config), new JottaClient(config)];
+  await Promise.all(clients.flatMap((client) => [client.ensureReady(), client.ensureReady()]));
+  assert.equal(logins, 1);
+  assert.deepEqual(clients.map((client) => client.getUsername()), ["u", "u"]);
+});
+
+it("reclaims stopped owners without letting competing waiters replace a new lock", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "jotta-reclaim-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "tokens.json");
+  const store = new TokenStore(path);
+  const lock = path + ".lock";
+  await writeFile(lock, "2147483647");
+  await store.withLock(async () => {});
+  await mkdir(lock);
+  await writeFile(join(lock, "2147483647-0123456789abcdef01234567"), "");
+  let active = 0;
+  await Promise.all(Array.from({ length: 6 }, () => store.withLock(async () => {
+    assert.equal(++active, 1);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    active--;
+  })));
 });

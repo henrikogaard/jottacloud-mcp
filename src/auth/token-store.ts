@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { mkdir, readFile, readdir, rename, rmdir, stat, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 
 export type StoredTokens = {
   access_token: string;
@@ -44,65 +44,67 @@ export class TokenStore {
   }
 
   async withLock<T>(fn: () => Promise<T>): Promise<T> {
-    const lockPath = `${this.path}.lock`;
-    await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
-    const handle = await acquireLock(lockPath, this.lockOptions);
-    const lockStat = await handle.stat();
-    try {
-      await handle.writeFile(String(process.pid), { encoding: "utf8" });
-      return await fn();
-    } finally {
-      await handle.close().catch(() => undefined);
-      // Verify inode before unlinking so a stale-reclaimed lock held by another process is never clobbered.
-      const current = await stat(lockPath).catch(() => undefined);
-      if (current && current.ino === lockStat.ino && current.dev === lockStat.dev) {
-        await unlink(lockPath).catch(() => undefined);
-      }
-    }
+    return withFileLock(`${this.path}.lock`, fn, this.lockOptions);
   }
 }
 
-async function acquireLock(lockPath: string, opts: LockOptions) {
-  const waitTimeoutMs = opts.waitTimeoutMs ?? 6_000;
-  const staleLockMs = opts.staleLockMs ?? 60_000;
-  const deadline = Date.now() + waitTimeoutMs;
-  let attempt = 0;
-
-  while (true) {
-    try {
-      return await open(lockPath, "wx", 0o600);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST") throw err;
-
-      const info = await stat(lockPath).catch(() => undefined);
-      const existing = await readFile(lockPath, "utf8").catch(() => "");
-      const pid = Number.parseInt(existing.trim(), 10);
-      const isStaleAge = info !== undefined && Date.now() - info.mtimeMs > staleLockMs;
-      const isDeadPid = existing.trim().length > 0 && (!Number.isFinite(pid) || !pidAlive(pid));
-
-      if (info && (isDeadPid || isStaleAge)) {
-        // Atomically move the stale lock aside before unlinking so concurrent waiters cannot unlink a fresh live lock.
-        const staleTmp = `${lockPath}.stale.${process.pid}.${randomBytes(4).toString("hex")}`;
-        try {
-          await rename(lockPath, staleTmp);
-          await unlink(staleTmp).catch(() => undefined);
-        } catch {
-          // Another process already moved or unlinked it; retry loop.
+// Publish a nonempty directory atomically. A reaper can only unlink the
+// observed owner's unique marker, never the marker of a replacement owner.
+export async function withFileLock<T>(lockPath: string, fn: () => Promise<T>, opts: LockOptions = {}): Promise<T> {
+  const owner = `${process.pid}-${randomBytes(12).toString("hex")}`;
+  const staging = `${lockPath}.${owner}`;
+  const deadline = Date.now() + (opts.waitTimeoutMs ?? 6_000);
+  await mkdir(dirname(lockPath), { recursive: true, mode: 0o700 });
+  await mkdir(staging, { mode: 0o700 });
+  let held = false;
+  try {
+    await writeFile(join(staging, owner), "", { mode: 0o600 });
+    for (;;) {
+      try {
+        await rename(staging, lockPath);
+        held = true;
+        return await fn();
+      } catch (err) {
+        if (held || !["ENOTEMPTY", "EEXIST", "EPERM", "ENOTDIR", "EISDIR"].includes((err as NodeJS.ErrnoException).code ?? "")) {
+          throw err;
         }
-        continue;
       }
 
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Token store is locked (${lockPath}). Another jottacloud-mcp process is refreshing tokens and did not finish within ${waitTimeoutMs}ms.`,
-        );
-      }
-
-      attempt += 1;
-      const delay = Math.min(250, 25 * attempt) + Math.floor(Math.random() * 25);
-      await new Promise((resolve) => setTimeout(resolve, delay));
+      if (Date.now() >= deadline) throw new Error("Another Jottacloud operation still holds the lock. Please retry.");
+      await reclaimStoppedOwner(lockPath, opts.staleLockMs ?? 60_000);
+      await new Promise((resolve) => setTimeout(resolve, 25 + Math.floor(Math.random() * 25)));
     }
+  } finally {
+    const directory = held ? lockPath : staging;
+    await unlink(join(directory, owner)).catch(() => undefined);
+    await rmdir(directory).catch(() => undefined);
+  }
+}
+
+async function reclaimStoppedOwner(lockPath: string, staleLockMs: number) {
+  try {
+    const info = await stat(lockPath);
+    if (info.isDirectory()) {
+      const markers = await readdir(lockPath);
+      if (markers.length === 0) {
+        await rmdir(lockPath);
+      } else if (markers.length === 1 && /^\d+-[a-f0-9]{24}$/.test(markers[0]!)) {
+        const marker = markers[0]!;
+        if (!pidAlive(Number.parseInt(marker, 10))) {
+          await unlink(join(lockPath, marker));
+          await rmdir(lockPath);
+        }
+      }
+      return;
+    }
+    // Compatibility with a PID file from an older server. Age is only a
+    // fallback for an interrupted initialization without a recorded PID.
+    const pid = Number.parseInt(await readFile(lockPath, "utf8"), 10);
+    if (Number.isInteger(pid) ? !pidAlive(pid) : Date.now() - info.mtimeMs > staleLockMs) {
+      await unlink(lockPath);
+    }
+  } catch (err) {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST", "EISDIR", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
   }
 }
 

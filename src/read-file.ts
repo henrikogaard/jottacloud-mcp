@@ -16,6 +16,8 @@ export type ReadFileOptions = {
   sheet?: string;
   thumbnail?: boolean;
   strict_utf8?: boolean;
+  /** Internal per-file scan limit, independent of the inline MCP response limit. */
+  searchMaxBytes?: number;
   extraRoots?: string[];
 };
 
@@ -37,6 +39,7 @@ export type ReadFilePayload = {
   totalLines?: number;
   totalLinesTruncated?: boolean;
   hasMoreLines?: boolean;
+  partialLine?: boolean;
   extractedFrom?: ExtractedFormat;
   totalPages?: number;
   startPage?: number;
@@ -142,7 +145,10 @@ export async function readFilePayload(
     throw new Error(`${path} is a directory`);
   }
 
-  const cap = Math.min(opts.max_bytes ?? config.limits.readMaxBytes, config.limits.readMaxBytes);
+  const readLimit = opts.searchMaxBytes === undefined
+    ? config.limits.readMaxBytes
+    : Math.min(opts.searchMaxBytes, config.limits.contentSearchMaxFileBytes);
+  const cap = Math.min(opts.max_bytes ?? readLimit, readLimit);
   const knownSize = info.size;
   const size = knownSize ?? 0;
   const uri = fileUri(info.path || path);
@@ -217,6 +223,7 @@ export async function readFilePayload(
     const thumbSize: ThumbnailSize = "WL";
     try {
       const thumb = await client.readThumbnail(path, thumbSize, extra);
+      if (thumb.bytes.length > cap) throw new Error("Thumbnail exceeds the requested byte limit");
       return {
         ...base,
         mime: thumb.mime ?? info.mime ?? "image/jpeg",
@@ -238,42 +245,79 @@ export async function readFilePayload(
     if (opts.end_line !== undefined && opts.end_line < startLine) {
       throw new Error(`end_line (${opts.end_line}) must be >= start_line (${startLine})`);
     }
-    const readCap = config.limits.readMaxBytes;
-    const rangeEnd = knownSize !== undefined ? Math.min(knownSize, readCap) - 1 : readCap - 1;
-    const { bytes, mime } = await client.readBytes(path, { start: 0, end: rangeEnd }, extra);
-    const actualSize = knownSize ?? bytes.length;
-    const fileTruncated = knownSize !== undefined ? knownSize > bytes.length : bytes.length >= readCap;
-    const trimmed = trimUtf8Slice(bytes, false, fileTruncated);
-    if (!looksText(info.mime ?? mime, trimmed.slice, false)) {
-      throw new Error(`${path} does not appear to be UTF-8 text; line-range reads only apply to text files.`);
+    // Scan bounded ranges for the start line. Discard earlier chunks and
+    // count LF bytes directly so a split code point or CRLF is harmless.
+    const scanLimit = Math.min(knownSize ?? Infinity, config.limits.extractMaxBytes);
+    const chunks: Buffer[] = [];
+    let offset = 0;
+    let totalLines = 1;
+    let firstByte = startLine === 1 ? 0 : undefined;
+    let endByte: number | undefined;
+    let mime = info.mime;
+    let more = true;
+    while (offset < scanLimit) {
+      const length = Math.min(config.limits.readMaxBytes, scanLimit - offset);
+      const result = await client.readBytes(path, { start: offset, end: offset + length - 1 }, extra);
+      const bytes = result.bytes;
+      mime ??= result.mime;
+      if (!offset && !looksText(mime, bytes, true)) {
+        throw new Error(`${path} does not appear to be UTF-8 text. Line ranges require a text file.`);
+      }
+      if (knownSize !== undefined && bytes.length !== length) {
+        throw new Error("File changed or a range was incomplete while reading lines. Retry the read.");
+      }
+      if (!bytes.length) {
+        more = false;
+        break;
+      }
+      for (let i = bytes.indexOf(10); i !== -1; i = bytes.indexOf(10, i + 1)) {
+        if (totalLines === opts.end_line) endByte = offset + i;
+        if (++totalLines === startLine) firstByte = offset + i + 1;
+      }
+      if (firstByte !== undefined) chunks.push(bytes.subarray(Math.max(0, firstByte - offset)));
+      offset += bytes.length;
+      more = knownSize !== undefined ? offset < knownSize : bytes.length === length;
+      // Even if every CRLF normalizes to a single LF, this fills the output.
+      if (!more || endByte !== undefined || (firstByte !== undefined && offset - firstByte > 2 * cap)) break;
     }
-    const allLines = trimmed.slice.toString("utf8").split(/\r?\n/);
-    const totalLines = allLines.length;
-    const requestedEnd = opts.end_line ?? totalLines;
-    const endLine = Math.min(requestedEnd, totalLines);
-    const slice = startLine > totalLines ? [] : allLines.slice(startLine - 1, endLine);
-    let content = slice.join("\n");
-    let sliceTruncated = false;
-    if (Buffer.byteLength(content, "utf8") > cap) {
-      content = trimUtf8Boundaries(Buffer.from(content, "utf8").subarray(0, cap), false, true).toString("utf8");
-      sliceTruncated = true;
+    if (more && (firstByte === undefined || firstByte === offset)) {
+      throw new Error(`Requested line is beyond the ${scanLimit}-byte scan limit. Use offset pagination.`);
     }
-    const returnedLineCount = slice.length === 0 ? 0 : content.split("\n").length;
-    const returnedEndLine = returnedLineCount === 0 ? startLine - 1 : startLine + returnedLineCount - 1;
-    const hasMoreLines = returnedEndLine < totalLines || fileTruncated;
+
+    const selected = Buffer.concat(chunks);
+    let end = endByte === undefined ? selected.length : endByte - firstByte!;
+    if (endByte !== undefined && selected[end - 1] === 13) end--;
+    const incomplete = more && endByte === undefined;
+    const normalized = trimUtf8Boundaries(selected.subarray(0, end), false, incomplete)
+      .toString("utf8").replace(/\r\n/g, "\n");
+    const clipped = Buffer.byteLength(normalized) > cap;
+    let content = normalized;
+    let partialLine = incomplete;
+    if (clipped || incomplete) {
+      const prefix = trimUtf8Boundaries(Buffer.from(normalized).subarray(0, cap), false, clipped);
+      const lastBreak = prefix.lastIndexOf(10);
+      partialLine = lastBreak < 0;
+      content = (partialLine ? prefix : prefix.subarray(0, lastBreak)).toString("utf8");
+      if (partialLine && !content) throw new Error("Byte limit cannot fit a UTF-8 character. Retry with at least 4 bytes.");
+    }
+    const bytesRead = Buffer.byteLength(content);
+    const returnedEndLine = firstByte === undefined ? startLine - 1 : startLine + content.split("\n").length - 1;
+    const hasMoreLines = returnedEndLine < totalLines || more;
     return {
       ...base,
-      size: actualSize,
-      mime: info.mime ?? mime,
-      truncated: fileTruncated || sliceTruncated || hasMoreLines,
+      size: knownSize ?? offset,
+      mime,
+      truncated: clipped || hasMoreLines,
       encoding: "utf8",
       content,
-      bytesRead: Buffer.byteLength(content, "utf8"),
+      bytesRead,
       startLine,
       endLine: returnedEndLine,
       totalLines,
-      totalLinesTruncated: fileTruncated || undefined,
+      totalLinesTruncated: more || undefined,
       hasMoreLines,
+      partialLine: partialLine || undefined,
+      nextOffset: partialLine ? firstByte! + bytesRead : undefined,
     };
   }
 
@@ -311,16 +355,20 @@ export async function readFilePayload(
     end = knownSize !== undefined ? Math.min(knownSize - 1, len - 1) : len - 1;
   }
 
-  const { bytes, mime } = await client.readBytes(path, { start, end }, extra);
+  const { bytes, mime } = await client.readBytes(path, { start, end }, extra, readLimit);
   const actualSize = knownSize ?? start + bytes.length;
   const rawEnd = start + bytes.length;
   const hasMoreAtEnd = knownSize !== undefined ? rawEnd < knownSize : bytes.length >= end - start + 1;
+
+  if (!bytes.length && hasMoreAtEnd) {
+    throw new Error("The server returned an empty byte range before the end of the file. Retry the read.");
+  }
 
   if (opts.strict_utf8) {
     if (bytes.includes(0)) {
       throw new Error(`${path} contains binary NUL bytes and is not valid UTF-8 text.`);
     }
-    const decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     return {
       ...base,
       size: actualSize,
@@ -340,9 +388,11 @@ export async function readFilePayload(
 
   if (textMode) {
     // Rewind nextOffset past any incomplete trailing UTF-8 sequence so the next page reads the complete character.
-    const madeProgress = trimmed.slice.length > 0;
-    const effectiveEnd = madeProgress ? rawEnd - trimmed.droppedEnd : rawEnd;
-    const finalSlice = madeProgress ? trimmed.slice : bytes;
+    if (trimmed.droppedEnd && !trimmed.slice.length) {
+      throw new Error("The byte window cannot fit the next UTF-8 character. Retry at the same offset with at least 4 bytes.");
+    }
+    const effectiveEnd = rawEnd - trimmed.droppedEnd;
+    const finalSlice = trimmed.slice;
     const nextOffset =
       knownSize !== undefined
         ? effectiveEnd < knownSize
@@ -359,7 +409,7 @@ export async function readFilePayload(
       truncated,
       encoding: "utf8",
       content: finalSlice.toString("utf8"),
-      offset: start + (madeProgress ? trimmed.droppedStart : 0),
+      offset: start + trimmed.droppedStart,
       bytesRead: finalSlice.length,
       nextOffset,
     };

@@ -203,6 +203,7 @@ describe("end-to-end MCP agent tools, resources, prompts, staging, and edits", (
         roots: ["/Archive"],
         readOnly: false,
         localStagingDir: stagingDir,
+        tokenStorePath: join(stagingDir, "session.json"),
       };
       const { client, files } = createFakeClient(config);
       const server = createJottaMcpServer(client, config);
@@ -414,6 +415,68 @@ describe("end-to-end MCP agent tools, resources, prompts, staging, and edits", (
     }
   });
 
+  it("preserves concurrent changes, UTF-8 markers and transfer sources across path aliases", async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "jotta-edit-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const config = {
+      ...loadConfig(), roots: ["/Archive", "/@Jotta/Archive"], device: "Jotta",
+      readOnly: false, tokenStorePath: join(dir, "session.json"),
+    };
+    const { client, files } = createFakeClient(config);
+    const server = createJottaMcpServer(client, config);
+    const [toServer, toClient] = InMemoryTransport.createLinkedPair();
+    const mcp = new Client({ name: "write-test", version: "1" });
+    await Promise.all([server.connect(toClient), mcp.connect(toServer)]);
+    t.after(async () => { await mcp.close(); await server.close(); });
+
+    const path = "/Archive/docs/note.md";
+    const file = files.get(path)!;
+    file.bytes = Buffer.from("\uFEFFold\n");
+    const edit = { path, expected_md5: md5(file.bytes), edits: [{ old_text: "old", new_text: "new" }] };
+    const originalRead = client.readBytes;
+    // The range comes from old metadata. Appended bytes lie outside it.
+    client.readBytes = async (...args) => {
+      file.bytes = Buffer.concat([file.bytes, Buffer.from("another writer\n")]);
+      return originalRead(...args);
+    };
+    const changed = await mcp.callTool({ name: "edit_file", arguments: edit });
+    assert.equal(changed.isError, true);
+    assert.match(JSON.stringify(changed.content), /changed remotely/);
+    assert.equal(files.get(path)!.bytes.toString(), "\uFEFFold\nanother writer\n");
+
+    client.readBytes = async () => ({ bytes: Buffer.from("\uFEFFold\nother content!\n") });
+    edit.expected_md5 = md5(file.bytes);
+    assert.equal((await mcp.callTool({ name: "edit_file", arguments: edit })).isError, true);
+    client.readBytes = originalRead;
+    const results = await Promise.all([1, 2].map(() => mcp.callTool({ name: "edit_file", arguments: edit })));
+    assert.equal(results.filter((r) => !r.isError).length, 1);
+    assert.equal(files.get(path)!.bytes.toString(), "\uFEFFnew\nanother writer\n");
+
+    const absent = "/Archive/new/note.md";
+    client.mkdirParents = async () => { files.set(absent, file); };
+    const create = await mcp.callTool({ name: "write_file", arguments: { path: absent, content: "mine" } });
+    assert.equal(create.isError, true);
+    assert.equal(files.get(absent), file);
+
+    let mutations = 0;
+    client.softDelete = client.copy = client.move = client.mkdirParents = async () => { mutations++; };
+    for (const name of ["copy_file", "move_file"]) {
+      for (const [from, to] of [
+        ["/@Jotta/Archive/docs/note.md", path], [path, "/@Jotta/Archive/docs/note.md"],
+        [path, "/Archive/docs"], ["/Archive/docs", path], ["/Archive/missing", path],
+      ]) {
+        const result = await mcp.callTool({ name, arguments: { from, to, overwrite: true } });
+        assert.equal(result.isError, true);
+      }
+    }
+    const restore = await mcp.callTool({ name: "restore_file", arguments: { from: "/Trash/missing", to: path, overwrite: true } });
+    assert.equal(restore.isError, true);
+    assert.equal(mutations, 0);
+    const valid = await mcp.callTool({ name: "copy_file", arguments: { from: path, to: absent, overwrite: true } });
+    assert.ok(!valid.isError);
+    assert.equal(mutations, 2);
+  });
+
   it("exposes read-only agent tools over HTTP only when JOTTACLOUD_HTTP_AGENT_TOOLS is enabled", async () => {
     const dir = await mkdtemp(join(tmpdir(), "jotta-http-agent-"));
     const issuer = new URL("http://127.0.0.1");
@@ -510,6 +573,12 @@ describe("end-to-end MCP agent tools, resources, prompts, staging, and edits", (
         }
         const readRes = await model.callTool({ name: "read_file", arguments: { path: "/Archive/docs/note.md" } });
         assert.ok(JSON.stringify(readRes.content).includes("Hello world"));
+
+        client.readBytes = async () => { throw new Error("private service detail"); };
+        const grep = await model.callTool({ name: "search_content", arguments: { path: "/Archive/docs", query: "Hello" } });
+        assert.ok(!grep.isError);
+        assert.match(JSON.stringify(grep.content), /Unable to read this file/);
+        assert.doesNotMatch(JSON.stringify(grep.content), /private service detail/);
 
         // Sanitized get_account_info in HTTP mode does not leak localStagingDir or email
         const acctRes = await model.callTool({ name: "get_account_info", arguments: {} });

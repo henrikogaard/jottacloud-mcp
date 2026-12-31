@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
+import { link, lstat, mkdir, open, rename, stat, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import type { AppConfig } from "../config.js";
 import { decodeLoginToken } from "../auth/login-token.js";
 import { TokenStore, type StoredTokens } from "../auth/token-store.js";
-import { encodeJfsPath, mapAgentPath, normalizeAgentPath, TRASH_ROOT, type JfsMapping } from "./paths.js";
+import { assertAllowedPath, encodeJfsPath, mapAgentPath, normalizeAgentPath, TRASH_ROOT, type JfsMapping } from "./paths.js";
 import {
   parseJfsXml,
   parseListstreamXml,
@@ -35,6 +35,34 @@ export class JottaError extends Error {
     super(message);
     this.name = "JottaError";
   }
+}
+
+type WriteConditions = { overwrite?: boolean; expected_md5?: string; size?: number };
+
+/** Re-read metadata as close to allocation as possible. JFS has no documented atomic compare-and-swap. */
+export async function checkWriteTarget(
+  client: Pick<JottaClient, "getNode">,
+  path: string,
+  conditions: WriteConditions,
+): Promise<boolean> {
+  let current: JfsNode;
+  try {
+    current = await client.getNode(path);
+  } catch (err) {
+    if (!(err instanceof JottaError && err.status === 404)) throw err;
+    if (conditions.expected_md5 !== undefined) throw new JottaError(`Precondition failed: ${path} does not exist.`);
+    return false;
+  }
+  if (current.kind === "folder") throw new JottaError(`${path} is a directory`);
+  if (conditions.expected_md5 !== undefined) {
+    if (current.deleted || !current.md5 || current.md5.toLowerCase() !== conditions.expected_md5.toLowerCase() ||
+        (conditions.size !== undefined && current.size !== conditions.size)) {
+      throw new JottaError(`Precondition failed: ${path} changed remotely. Read the file again before retrying.`);
+    }
+  } else if (!conditions.overwrite) {
+    throw new JottaError("File exists. Pass overwrite=true or expected_md5 to replace it.");
+  }
+  return true;
 }
 
 type TokenResponse = {
@@ -94,19 +122,25 @@ function isTrustedJottaUrl(raw: string): boolean {
 }
 
 export class JottaClient {
+  private readyInFlight?: Promise<void>;
   private refreshInFlight?: Promise<void>;
   private tokens?: StoredTokens;
   private username?: string;
   private liststreamCache = new Map<string, { fetchedAt: number; entries: JfsEntry[] }>();
   private liststreamInFlight = new Map<string, Promise<JfsEntry[]>>();
   private totalCachedEntries = 0;
+  private lastLockDirectoryChange?: bigint;
 
   constructor(
     private readonly config: AppConfig,
-    private readonly store = new TokenStore(config.tokenStorePath),
+    private readonly store: Pick<TokenStore, "read" | "write" | "withLock"> = new TokenStore(config.tokenStorePath),
   ) {}
 
   async loginWithPersonalToken(loginTokenRaw: string): Promise<void> {
+    await this.store.withLock(() => this.exchangeAndSave(loginTokenRaw));
+  }
+
+  private async exchangeAndSave(loginTokenRaw: string): Promise<void> {
     const login = decodeLoginToken(loginTokenRaw);
     let tokenUrl = DEFAULT_TOKEN_URL;
     if (isTrustedJottaUrl(login.well_known_link)) {
@@ -132,9 +166,11 @@ export class JottaClient {
     });
     const token = await postToken(tokenUrl, body);
     const username = await this.resolveUsername(token.access_token, login.username);
+    const tokens = { ...token, username };
+    await this.store.write(tokens);
     this.username = username;
-    this.tokens = { ...token, username };
-    await this.store.withLock(() => this.store.write(this.tokens!));
+    this.tokens = tokens;
+    this.invalidateCache();
   }
 
   async hasSession(): Promise<boolean> {
@@ -147,11 +183,22 @@ export class JottaClient {
   }
 
   async ensureReady(): Promise<void> {
+    this.readyInFlight ??= this.prepareSession().finally(() => {
+      this.readyInFlight = undefined;
+    });
+    return this.readyInFlight;
+  }
+
+  private async prepareSession(): Promise<void> {
     if (!this.tokens) {
       this.tokens = await this.store.read();
     }
     if (!this.tokens && this.config.loginToken) {
-      await this.loginWithPersonalToken(this.config.loginToken);
+      const loginToken = this.config.loginToken;
+      await this.store.withLock(async () => {
+        this.tokens = await this.store.read();
+        if (!this.tokens) await this.exchangeAndSave(loginToken);
+      });
     }
     if (!this.tokens) {
       throw new Error(
@@ -195,18 +242,12 @@ export class JottaClient {
     }
   }
 
-  invalidateCache(prefix?: string): void {
-    if (!prefix) {
-      this.liststreamCache.clear();
-      this.totalCachedEntries = 0;
-      return;
-    }
-    for (const [key, value] of this.liststreamCache.entries()) {
-      if (key.startsWith(prefix) || prefix.startsWith(key)) {
-        this.totalCachedEntries = Math.max(0, this.totalCachedEntries - value.entries.length);
-        this.liststreamCache.delete(key);
-      }
-    }
+  invalidateCache(): void {
+    // Outstanding responses predate this mutation. Never reuse them for a
+    // subsequent request or let them repopulate the invalidated cache.
+    this.liststreamInFlight.clear();
+    this.liststreamCache.clear();
+    this.totalCachedEntries = 0;
   }
 
   private pruneExpiredCache(): void {
@@ -314,7 +355,16 @@ export class JottaClient {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
     const ttl = this.config.cacheTtlMs;
-    const cacheKey = mapping.jfsRelative;
+    // Sibling stdio writers create and release their locks beside the token
+    // store. A directory change is a conservative reason to drop our cache,
+    // including reads that began before the sibling finished. External apps
+    // still require an explicit refresh or TTL expiry.
+    const directory = await stat(dirname(this.config.tokenStorePath), { bigint: true }).catch(() => undefined);
+    if (this.lastLockDirectoryChange !== directory?.mtimeNs) {
+      this.invalidateCache();
+      this.lastLockDirectoryChange = directory?.mtimeNs;
+    }
+    const cacheKey = JSON.stringify([mapping.jfsRelative, mapping.devicePrefix]);
 
     if (!opts.refresh && ttl > 0) {
       this.pruneExpiredCache();
@@ -341,13 +391,14 @@ export class JottaClient {
         devicePrefix: mapping.devicePrefix,
         username: this.getUsername(),
       });
-      this.putCache(cacheKey, entries);
       return entries;
     })();
 
     this.liststreamInFlight.set(cacheKey, fetchPromise);
     try {
-      return { entries: await fetchPromise, cached: false };
+      const entries = await fetchPromise;
+      if (this.liststreamInFlight.get(cacheKey) === fetchPromise) this.putCache(cacheKey, entries);
+      return { entries, cached: false };
     } finally {
       if (this.liststreamInFlight.get(cacheKey) === fetchPromise) {
         this.liststreamInFlight.delete(cacheKey);
@@ -406,6 +457,7 @@ export class JottaClient {
     maxBytes: number,
     extraRoots: string[] = [],
     overwrite = true,
+    expected?: { md5?: string; size?: number },
   ): Promise<{ bytes: number; md5: string; mime?: string }> {
     await this.ensureReady();
     const mapping = this.map(path, extraRoots);
@@ -439,7 +491,7 @@ export class JottaClient {
               throw new JottaError(`File exceeds local transfer limit (> ${maxBytes} bytes).`);
             }
             hash.update(value);
-            await handle.write(value);
+            await handle.writeFile(value);
           }
         } finally {
           await reader.cancel().catch(() => undefined);
@@ -448,14 +500,21 @@ export class JottaClient {
       }
       await handle.close();
 
-      // Re-verify destination is not a symlink (and absent if !overwrite) right before atomic commit.
+      const md5 = hash.digest("hex");
+      if ((expected?.size !== undefined && total !== expected.size) ||
+          (expected?.md5 && md5 !== expected.md5.toLowerCase())) {
+        throw new JottaError("Downloaded size or checksum changed. The local destination was left untouched.");
+      }
+      // Linking fails atomically if a competing download already won.
+      if (!overwrite) {
+        await link(tmp, destPath);
+        await unlink(tmp);
+        return { bytes: total, md5, mime };
+      }
       try {
         const existing = await lstat(destPath);
         if (existing.isSymbolicLink()) {
           throw new JottaError(`Refusing to overwrite symlink: ${destPath}`);
-        }
-        if (!overwrite) {
-          throw new JottaError(`Local file already exists: ${destPath}`);
         }
       } catch (err) {
         if (err instanceof JottaError) throw err;
@@ -463,7 +522,7 @@ export class JottaClient {
       }
 
       await rename(tmp, destPath);
-      return { bytes: total, md5: hash.digest("hex"), mime };
+      return { bytes: total, md5, mime };
     } catch (err) {
       await handle.close().catch(() => undefined);
       await unlink(tmp).catch(() => undefined);
@@ -475,6 +534,7 @@ export class JottaClient {
     remotePath: string,
     localPath: string,
     maxBytes: number,
+    conditions?: WriteConditions,
   ): Promise<{ state: string; skippedUpload: boolean; bytes: number; md5: string }> {
     await this.ensureReady();
     const mapping = this.map(remotePath);
@@ -493,6 +553,7 @@ export class JottaClient {
       const now = new Date().toISOString();
 
       for (let attempt = 0; attempt < 3; attempt++) {
+        if (conditions) await checkWriteTarget(this, remotePath, conditions);
         const allocate = await this.apiJson<AllocateResponse>("POST", "files/v1/allocate", {
           bytes: info.size,
           created: now,
@@ -547,15 +608,18 @@ export class JottaClient {
   }
 
   async mkdirParents(path: string): Promise<void> {
+    await this.ensureReady();
     const mapping = this.map(path);
-    const segs = [mapping.mount, ...mapping.restSegments];
-    let current = mapping.devicePrefix;
-    for (const seg of segs) {
+    let current = `${mapping.devicePrefix}/${mapping.mount}`;
+    for (const seg of mapping.restSegments) {
       current += `/${seg}`;
+      // Configured subfolders may have ancestors outside the allowed roots.
+      try { assertAllowedPath(current, this.config.roots); } catch { continue; }
       try {
         await this.mkdir(current);
-      } catch {
-        // existing folders are fine
+      } catch (err) {
+        const node = await this.getNode(current).catch(() => undefined);
+        if (node?.kind !== "folder") throw err;
       }
     }
   }
@@ -568,24 +632,22 @@ export class JottaClient {
     this.invalidateCache();
   }
 
-  async move(src: string, dest: string, extraSrcRoots: string[] = []): Promise<void> {
+  async move(src: string, dest: string, extraSrcRoots: string[] = [], sourceKind?: JfsNode["kind"]): Promise<void> {
     await this.ensureReady();
     const from = this.map(src, extraSrcRoots);
     const to = this.map(dest);
-    const srcNode = await this.getNode(src, extraSrcRoots);
-    const isFolder = srcNode.kind === "folder";
+    const isFolder = (sourceKind ?? (await this.getNode(src, extraSrcRoots)).kind) === "folder";
     const srcPath = isFolder ? `${from.jfsRelative}/` : from.jfsRelative;
     const query: Record<string, string> = isFolder ? { mvDir: to.moveDest } : { mv: to.moveDest };
     await this.jfs("POST", srcPath, query);
     this.invalidateCache();
   }
 
-  async copy(src: string, dest: string, extraSrcRoots: string[] = []): Promise<void> {
+  async copy(src: string, dest: string, extraSrcRoots: string[] = [], sourceKind?: JfsNode["kind"]): Promise<void> {
     await this.ensureReady();
     const from = this.map(src, extraSrcRoots);
     const to = this.map(dest);
-    const srcNode = await this.getNode(src, extraSrcRoots);
-    const isFolder = srcNode.kind === "folder";
+    const isFolder = (sourceKind ?? (await this.getNode(src, extraSrcRoots)).kind) === "folder";
     const srcPath = isFolder ? `${from.jfsRelative}/` : from.jfsRelative;
     const query: Record<string, string> = isFolder ? { cpDir: to.moveDest } : { cp: to.moveDest };
     await this.jfs("POST", srcPath, query);

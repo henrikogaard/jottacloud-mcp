@@ -1,7 +1,7 @@
 import { lstat, mkdir, realpath, stat } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AppConfig } from "./config.js";
-import { JottaError, type JottaClient } from "./jotta/client.js";
+import { checkWriteTarget, type JottaClient } from "./jotta/client.js";
 import { assertAllowedPath, fileUri, normalizeAgentPath } from "./jotta/paths.js";
 
 export class LocalStagingError extends Error {
@@ -135,8 +135,12 @@ export async function downloadToLocal(
     config.limits.localTransferMaxBytes,
     [],
     Boolean(opts.overwrite),
+    { size: info.size, md5: info.md5 },
   );
   const verified = info.md5 ? result.md5.toLowerCase() === info.md5.toLowerCase() : undefined;
+  if (verified === false || (info.size !== undefined && info.size !== result.bytes)) {
+    throw new LocalStagingError("Downloaded size or checksum changed.");
+  }
   return {
     remotePath,
     uri: fileUri(remotePath),
@@ -176,38 +180,11 @@ export async function uploadFromLocal(
     );
   }
 
-  let existed = false;
-  let existingMd5: string | undefined;
-  try {
-    const node = await client.getNode(remotePath);
-    if (node.kind === "folder") {
-      throw new LocalStagingError(`${remotePath} is a directory`);
-    }
-    existed = true;
-    existingMd5 = node.md5;
-  } catch (err) {
-    if (err instanceof LocalStagingError) throw err;
-    if (!(err instanceof JottaError && err.status === 404)) throw err;
+  const conditions = { expected_md5: opts.expected_md5, overwrite: opts.overwrite };
+  if (!(await checkWriteTarget(client, remotePath, conditions))) {
+    await client.mkdirParents(remotePath.replace(/\/[^/]+$/, "") || "/");
   }
-
-  if (opts.expected_md5) {
-    if (!existed) {
-      throw new LocalStagingError(
-        `Precondition failed: ${remotePath} does not exist (expected md5 ${opts.expected_md5}).`,
-      );
-    }
-    if ((existingMd5 ?? "").toLowerCase() !== opts.expected_md5.toLowerCase()) {
-      throw new LocalStagingError(
-        `Precondition failed: ${remotePath} changed remotely (expected md5 ${opts.expected_md5}, current ${existingMd5 ?? "unknown"}).`,
-      );
-    }
-  } else if (existed && !opts.overwrite) {
-    throw new LocalStagingError(`Remote file exists (${remotePath}). Pass overwrite=true or expected_md5 to replace it.`);
-  }
-
-  const parent = remotePath.replace(/\/[^/]+$/, "") || "/";
-  await client.mkdirParents(parent);
-  const result = await client.uploadFromFile(remotePath, source.resolvedPath, config.limits.localTransferMaxBytes);
+  const result = await client.uploadFromFile(remotePath, source.resolvedPath, config.limits.localTransferMaxBytes, conditions);
   return {
     localPath: source.resolvedPath,
     remotePath,

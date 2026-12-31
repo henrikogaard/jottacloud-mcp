@@ -47,19 +47,19 @@ export function buildZip(entries: { name: string; data: Buffer | string; deflate
   return Buffer.concat([...locals, cdBuf, eocd]);
 }
 
-/** Build a minimal valid multi-page PDF 1.4 buffer with literal Helvetica text per page. */
-export function buildMinimalPdf(pages: string[]): Buffer {
+/** Build a minimal valid multi-page PDF 1.4 buffer with literal Helvetica text or custom PDF operators. */
+export function buildMinimalPdf(pages: string[], custom?: { font: string; operators: string }): Buffer {
   const objects: string[] = [];
   const pageObjIds: number[] = [];
 
   objects.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
   objects.push("");
-  objects.push("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+  objects.push(`3 0 obj\n<< /Type /Font ${custom?.font ?? "/Subtype /Type1 /BaseFont /Helvetica"} >>\nendobj\n`);
 
   let nextId = 4;
   for (const text of pages) {
     const escaped = text.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
-    const stream = `BT /F1 12 Tf 72 720 Td (${escaped}) Tj ET\n`;
+    const stream = `BT /F1 12 Tf 72 720 Td ${custom?.operators ?? `(${escaped}) Tj`} ET\n`;
     const contentId = nextId++;
     const pageId = nextId++;
     pageObjIds.push(pageId);
@@ -86,4 +86,13 @@ export function buildMinimalPdf(pages: string[]): Buffer {
   }
   out += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
   return Buffer.from(out, "utf8");
+}
+
+export function buildJapanesePdf(): Buffer {
+  return buildMinimalPdf([""], {
+    font: `/Subtype /Type0 /BaseFont /HeiseiMin-W3 /Encoding /UniJIS-UCS2-H
+      /DescendantFonts [<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiMin-W3
+      /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 5 >> >>]`,
+    operators: "<65E5672C8A9E> Tj",
+  });
 }

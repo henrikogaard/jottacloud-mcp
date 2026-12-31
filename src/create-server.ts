@@ -4,11 +4,13 @@ import {
   type CallToolResult,
   type ServerContext,
 } from "@modelcontextprotocol/server";
+import { createHash } from "node:crypto";
 import * as z from "zod/v4";
+import { withFileLock } from "./auth/token-store.js";
 import type { AppConfig } from "./config.js";
 import { askLoginToken, envLoginHint } from "./login.js";
-import { assertAllowedPath, fileUri, PathError, TRASH_ROOT } from "./jotta/paths.js";
-import { JottaError, type JottaClient } from "./jotta/client.js";
+import { assertAllowedPath, fileUri, mapAgentPath, TRASH_ROOT } from "./jotta/paths.js";
+import { checkWriteTarget, JottaError, type JottaClient } from "./jotta/client.js";
 import { registerBrowser } from "./browser-tools.js";
 import { isRasterImage, readFilePayload, trimUtf8Boundaries } from "./read-file.js";
 import {
@@ -54,28 +56,39 @@ function paginate<T>(items: T[], cursor: string | undefined, limit: number): { i
   return { items: slice, nextCursor: next < items.length ? String(next) : undefined };
 }
 
-async function replaceIfNeeded(
+async function prepareTransfer(
   client: JottaClient,
+  config: AppConfig,
+  source: string,
   dest: string,
   overwrite: boolean | undefined,
-): Promise<CallToolResult | undefined> {
-  let destNode;
+  extraRoots: string[] = [],
+): Promise<"file" | "folder"> {
+  const canonical = (path: string, roots: string[]) =>
+    mapAgentPath(path, roots, "", config.device).allocatePath.normalize("NFC").toLowerCase();
+  const from = canonical(source, [...config.roots, ...extraRoots]);
+  const to = canonical(dest, config.roots);
+  if (from === to || from.startsWith(`${to}/`) || to.startsWith(`${from}/`)) {
+    throw new JottaError("Source and destination must be different and cannot contain one another.");
+  }
+
+  // Resolve the source before doing anything that could remove a destination.
+  const src = await client.getNode(source, extraRoots);
+  if (!extraRoots.length && src.kind === "file" && src.deleted) throw new JottaError("Source is deleted.");
+  let target;
   try {
-    destNode = await client.getNode(dest);
+    target = await client.getNode(dest);
   } catch (err) {
-    if (isNotFoundError(err)) {
-      destNode = undefined;
-    } else {
-      return fail(err);
-    }
+    if (!isNotFoundError(err)) throw err;
+    await client.mkdirParents(dest.replace(/\/[^/]+$/, "") || "/");
+    return src.kind;
   }
-  if (destNode && !overwrite) {
-    return fail("Destination exists. Pass overwrite=true to replace it (destination is soft-deleted first).");
+  if (!overwrite) throw new JottaError("Destination exists. Pass overwrite=true to replace it (destination is soft-deleted first).");
+  if (src.kind === "file" && target.kind === "file" && src.uuid && src.uuid === target.uuid) {
+    throw new JottaError("Source and destination refer to the same file.");
   }
-  if (destNode && overwrite) {
-    await client.softDelete(dest, destNode.kind === "folder" ? "folder" : "file");
-  }
-  return undefined;
+  await client.softDelete(dest, target.kind);
+  return src.kind;
 }
 
 export type RegisterReadOptions = {
@@ -323,7 +336,7 @@ export function registerReadAgentTools(
       inputSchema: z.object({
         query: z.string().min(1).describe("Substring or regular expression to match per line"),
         path: z.string().describe("Folder path under a configured root to search inside"),
-        regex: z.boolean().optional().describe("Treat query as a safe JS regular expression (default: false)"),
+        regex: z.boolean().optional().describe("Use a restricted JS regular expression. Lines over 8192 characters are skipped and reported."),
         case_sensitive: z.boolean().optional().describe("Case-sensitive match (default: false)"),
         glob: z.string().optional().describe("Filter candidate files by glob (e.g. '*.md')"),
         extensions: z.array(z.string()).max(30).optional().describe("Override default text extensions (e.g. ['md', 'txt'])"),
@@ -338,7 +351,7 @@ export function registerReadAgentTools(
     },
     async (args) => {
       try {
-        return ok(await searchContent(client, config, args));
+        return ok(await searchContent(client, config, { ...args, sanitizeErrors: sanitize }));
       } catch (err) {
         return fail(err, sanitize);
       }
@@ -356,7 +369,7 @@ export function registerReadAgentTools(
         offset: z.number().int().min(0).optional().describe("Byte offset to start reading from (for paginating large files)"),
         head: z.number().int().min(1).optional().describe("Read at most this many bytes from offset/start"),
         tail: z.number().int().min(1).optional().describe("Read at most this many bytes from the end of the file"),
-        start_line: z.number().int().min(1).optional().describe("1-based start line for UTF-8 text files"),
+        start_line: z.number().int().min(1).optional().describe("1-based start line for UTF-8 text files, scanning up to 10 MiB"),
         end_line: z.number().int().min(1).optional().describe("1-based inclusive end line for UTF-8 text files"),
         extract_text: z.boolean().optional().describe("Extract text from PDF/DOCX/XLSX/PPTX/ODF documents (default: true)"),
         start_page: z.number().int().min(1).optional().describe("1-based start page/slide for PDF/PPTX extraction"),
@@ -561,11 +574,16 @@ export function registerWriteAgentTools(
 ): void {
   const includeLocalStaging = opts.includeLocalStaging !== false && Boolean(config.localStagingDir);
 
+  // Independent stdio agents sharing a session must not race each other's
+  // read/check/write sequences. Use a separate lock so refresh can still run.
+  const mutate = (action: () => Promise<CallToolResult>) =>
+    withFileLock(`${config.tokenStorePath}.write.lock`, action, { waitTimeoutMs: 30_000 }).catch((err) => fail(err));
+
   server.registerTool(
     "write_file",
     {
       description:
-        "Create or overwrite a file. Provide utf8 text or base64. Overwrite requires overwrite=true or a matching expected_md5 precondition (optimistic lock). Size is capped.",
+        "Create or overwrite a file. Provide utf8 text or base64. Overwrite requires overwrite=true or a matching expected_md5 precondition (optimistic check). Size is capped.",
       inputSchema: z.object({
         path: z.string(),
         content: z.string(),
@@ -575,53 +593,28 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, destructiveHint: false, idempotentHint: false },
     },
-    async ({ path, content, encoding, overwrite, expected_md5 }) => {
-      try {
+    async ({ path, content, encoding, overwrite, expected_md5 }) =>
+      mutate(async () => {
         const normalizedPath = assertAllowedPath(path, config.roots);
         const bytes = encoding === "base64" ? Buffer.from(content, "base64") : Buffer.from(content, "utf8");
         if (bytes.length > config.limits.writeMaxBytes) {
           return fail(`File too large for MCP write (${bytes.length} > ${config.limits.writeMaxBytes} bytes)`);
         }
-        let existed = false;
-        let existingMd5: string | undefined;
-        let existingModified: string | undefined;
-        try {
-          const node = await client.getNode(normalizedPath);
-          if (node.kind === "folder") return fail(`${normalizedPath} is a directory`);
-          existed = true;
-          existingMd5 = node.md5;
-          existingModified = node.modified;
-        } catch (err) {
-          if (err instanceof PathError) return fail(err);
-          if (!isNotFoundError(err)) return fail(err);
+        const conditions = { expected_md5, overwrite };
+        if (!(await checkWriteTarget(client, normalizedPath, conditions))) {
+          await client.mkdirParents(normalizedPath.replace(/\/[^/]+$/, "") || "/");
+          await checkWriteTarget(client, normalizedPath, conditions);
         }
-        if (expected_md5) {
-          if (!existed) {
-            return fail(`Precondition failed: ${normalizedPath} does not exist (expected md5 ${expected_md5}).`);
-          }
-          if ((existingMd5 ?? "").toLowerCase() !== expected_md5.toLowerCase()) {
-            return fail(
-              `Precondition failed: ${normalizedPath} changed remotely (expected md5 ${expected_md5}, current ${existingMd5 ?? "unknown"}, modified ${existingModified ?? "unknown"}).`,
-            );
-          }
-        } else if (existed && !overwrite) {
-          return fail("File exists. Pass overwrite=true or expected_md5 to replace it.");
-        }
-        const parent = normalizedPath.replace(/\/[^/]+$/, "") || "/";
-        await client.mkdirParents(parent);
         const result = await client.writeFile(normalizedPath, bytes);
         return ok({ path: normalizedPath, uri: fileUri(normalizedPath), bytes: bytes.length, ...result });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
     "edit_file",
     {
       description:
-        "Apply targeted find-and-replace edits to a strict UTF-8 text file without rewriting the whole file in tool arguments. Supports expected_md5 optimistic locking and dry_run diff preview.",
+        "Apply targeted find-and-replace edits to a strict UTF-8 text file without rewriting the whole file in tool arguments. Supports expected_md5 optimistic checks and dry_run diff preview.",
       inputSchema: z.object({
         path: z.string(),
         edits: z
@@ -639,8 +632,8 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, destructiveHint: false, idempotentHint: false },
     },
-    async ({ path, edits, expected_md5, dry_run }) => {
-      try {
+    async ({ path, edits, expected_md5, dry_run }) =>
+      mutate(async () => {
         const normalizedPath = assertAllowedPath(path, config.roots);
         const payload = await readFilePayload(client, config, normalizedPath, {
           max_bytes: config.limits.readMaxBytes,
@@ -653,7 +646,7 @@ export function registerWriteAgentTools(
             `${normalizedPath} exceeds readMaxBytes (${config.limits.readMaxBytes} bytes) and cannot be safely edited inline.`,
           );
         }
-        if (expected_md5 && (payload.md5 ?? "").toLowerCase() !== expected_md5.toLowerCase()) {
+        if (expected_md5 !== undefined && (payload.md5 ?? "").toLowerCase() !== expected_md5.toLowerCase()) {
           return fail(
             `Precondition failed: ${normalizedPath} changed remotely (expected md5 ${expected_md5}, current ${payload.md5 ?? "unknown"}).`,
           );
@@ -678,6 +671,11 @@ export function registerWriteAgentTools(
           });
         }
 
+        const original = Buffer.from(payload.content, "utf8");
+        if (!payload.md5 || createHash("md5").update(original).digest("hex") !== payload.md5.toLowerCase()) {
+          return fail("Cannot verify the original file. Read it again before retrying.");
+        }
+        await checkWriteTarget(client, normalizedPath, { expected_md5: payload.md5, size: original.length });
         const result = await client.writeFile(normalizedPath, bytes);
         return ok({
           path: normalizedPath,
@@ -690,10 +688,7 @@ export function registerWriteAgentTools(
           state: result.state,
           diff,
         });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -705,15 +700,12 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: true },
     },
-    async ({ path }) => {
-      try {
+    async ({ path }) =>
+      mutate(async () => {
         const normalizedPath = assertAllowedPath(path, config.roots);
         await client.mkdirParents(normalizedPath);
         return ok({ path: normalizedPath, uri: fileUri(normalizedPath), created: true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -727,20 +719,14 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: false },
     },
-    async ({ from, to, overwrite }) => {
-      try {
+    async ({ from, to, overwrite }) =>
+      mutate(async () => {
         const normFrom = assertAllowedPath(from, config.roots);
         const normTo = assertAllowedPath(to, config.roots);
-        const blocked = await replaceIfNeeded(client, normTo, overwrite);
-        if (blocked) return blocked;
-        const parent = normTo.replace(/\/[^/]+$/, "") || "/";
-        if (parent !== "/") await client.mkdirParents(parent);
-        await client.copy(normFrom, normTo);
+        const kind = await prepareTransfer(client, config, normFrom, normTo, overwrite);
+        await client.copy(normFrom, normTo, [], kind);
         return ok({ from: normFrom, to: normTo, uri: fileUri(normTo), copied: true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -754,20 +740,14 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: false },
     },
-    async ({ from, to, overwrite }) => {
-      try {
+    async ({ from, to, overwrite }) =>
+      mutate(async () => {
         const normFrom = assertAllowedPath(from, config.roots);
         const normTo = assertAllowedPath(to, config.roots);
-        const blocked = await replaceIfNeeded(client, normTo, overwrite);
-        if (blocked) return blocked;
-        const parent = normTo.replace(/\/[^/]+$/, "") || "/";
-        if (parent !== "/") await client.mkdirParents(parent);
-        await client.move(normFrom, normTo);
+        const kind = await prepareTransfer(client, config, normFrom, normTo, overwrite);
+        await client.move(normFrom, normTo, [], kind);
         return ok({ from: normFrom, to: normTo, uri: fileUri(normTo) });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -781,23 +761,17 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: false },
     },
-    async ({ from, to, overwrite }) => {
-      try {
+    async ({ from, to, overwrite }) =>
+      mutate(async () => {
         const trashRoots = client.extraRootsFor(from, true);
         if (trashRoots.length === 0) {
           return fail(`restore_file source must be under ${TRASH_ROOT}`);
         }
         const normTo = assertAllowedPath(to, config.roots);
-        const blocked = await replaceIfNeeded(client, normTo, overwrite);
-        if (blocked) return blocked;
-        const parent = normTo.replace(/\/[^/]+$/, "") || "/";
-        if (parent !== "/") await client.mkdirParents(parent);
-        await client.move(from, normTo, trashRoots);
+        const kind = await prepareTransfer(client, config, from, normTo, overwrite, trashRoots);
+        await client.move(from, normTo, trashRoots, kind);
         return ok({ from, to: normTo, uri: fileUri(normTo), restored: true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -811,8 +785,8 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, destructiveHint: true },
     },
-    async ({ path, confirm }) => {
-      try {
+    async ({ path, confirm }) =>
+      mutate(async () => {
         if (confirm !== true) {
           return fail("Refusing to delete without confirm=true (soft-delete to trash).");
         }
@@ -820,10 +794,7 @@ export function registerWriteAgentTools(
         const node = await client.getNode(normalizedPath);
         await client.softDelete(normalizedPath, node.kind === "folder" ? "folder" : "file");
         return ok({ path: normalizedPath, deleted: true, mode: "trash" });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -835,14 +806,11 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: false },
     },
-    async ({ path }) => {
-      try {
+    async ({ path }) =>
+      mutate(async () => {
         const node = await client.setShare(path, true);
         return ok(node);
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   server.registerTool(
@@ -854,14 +822,11 @@ export function registerWriteAgentTools(
       }),
       annotations: { ...openWorld, idempotentHint: true },
     },
-    async ({ path }) => {
-      try {
+    async ({ path }) =>
+      mutate(async () => {
         const node = await client.setShare(path, false);
         return ok({ ...node, revoked: true });
-      } catch (err) {
-        return fail(err);
-      }
-    },
+      }),
   );
 
   if (includeLocalStaging) {
@@ -878,13 +843,7 @@ export function registerWriteAgentTools(
         }),
         annotations: { ...openWorld, destructiveHint: false, idempotentHint: false },
       },
-      async (args) => {
-        try {
-          return ok(await uploadFromLocal(client, config, args));
-        } catch (err) {
-          return fail(err);
-        }
-      },
+      async (args) => mutate(async () => ok(await uploadFromLocal(client, config, args))),
     );
   }
 }

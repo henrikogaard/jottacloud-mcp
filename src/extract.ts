@@ -1,12 +1,14 @@
 import { inflateRawSync } from "node:zlib";
 import { XMLParser } from "fast-xml-parser";
-import { getDocumentProxy } from "unpdf";
+import { getDocumentProxy, getResolvedPDFJS } from "unpdf";
+import { PdfAssets } from "./pdf-assets.js";
 
 export type ExtractedFormat = "pdf" | "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp";
 
 export type ExtractOptions = {
   name: string;
   mime?: string;
+  /** Output budget in UTF-8 bytes, including page headers. */
   maxChars: number;
   startPage?: number;
   endPage?: number;
@@ -114,13 +116,33 @@ export async function extractDocumentText(
   }
 }
 
-function clampText(text: string, maxChars: number): { text: string; truncated: boolean } {
-  if (text.length <= maxChars) return { text, truncated: false };
-  return { text: text.slice(0, maxChars), truncated: true };
+function clampText(text: string, maxBytes: number): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text) <= maxBytes) return { text, truncated: false };
+  const bytes = Buffer.from(text);
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--;
+  return { text: bytes.toString("utf8", 0, end), truncated: true };
 }
 
 async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<ExtractedDocument> {
-  const pdf = await getDocumentProxy(new Uint8Array(bytes));
+  // unpdf installs Iterator.prototype.join, but Node 20 only exposes the
+  // intrinsic iterator prototype through concrete iterators.
+  if (!("Iterator" in globalThis)) {
+    const prototype = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+    const shim = { prototype };
+    Object.defineProperty(globalThis, "Iterator", { value: shim, configurable: true, writable: true });
+    try {
+      await getResolvedPDFJS();
+    } finally {
+      if (Reflect.get(globalThis, "Iterator") === shim) Reflect.deleteProperty(globalThis, "Iterator");
+    }
+  }
+  const pdf = await getDocumentProxy(new Uint8Array(bytes), {
+    BinaryDataFactory: PdfAssets,
+    useSystemFonts: true,
+    useWorkerFetch: false,
+    verbosity: 0,
+  });
   try {
     const totalPages = pdf.numPages;
     if (totalPages === 0) {
@@ -141,11 +163,9 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
       let currentLine = "";
       for (const item of tc.items) {
         if (!("str" in item)) continue;
-        const str = String(item.str);
-        if (currentLine && str && !currentLine.endsWith(" ") && !str.startsWith(" ")) {
-          currentLine += " ";
-        }
-        currentLine += str;
+        // PDF.js already inserts whitespace for geometric gaps. A font change
+        // alone can split a word or amount across adjacent runs.
+        currentLine += item.str;
         if ("hasEOL" in item && item.hasEOL) {
           lines.push(currentLine.trimEnd());
           currentLine = "";
@@ -155,17 +175,17 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
       const block = `--- Page ${pageNum} ---\n${lines.join("\n").trim()}`;
       const sepLen = parts.length > 0 ? 2 : 0;
 
-      if (totalLen + sepLen + block.length > opts.maxChars) {
-        const allow = Math.max(0, opts.maxChars - totalLen - sepLen);
-        if (allow > 0) {
-          parts.push(block.slice(0, allow));
+      const clipped = clampText(block, opts.maxChars - totalLen - sepLen);
+      if (clipped.truncated) {
+        if (clipped.text) {
+          parts.push(clipped.text);
           lastExtractedPage = pageNum;
         }
         charTruncated = true;
         break;
       }
       parts.push(block);
-      totalLen += sepLen + block.length;
+      totalLen += sepLen + Buffer.byteLength(block);
       lastExtractedPage = pageNum;
     }
 
@@ -179,9 +199,7 @@ async function extractPdf(bytes: Buffer, opts: ExtractOptions): Promise<Extracte
       endPage: Math.max(startPage, lastExtractedPage),
     };
   } finally {
-    const disposable = pdf as { cleanup?: () => Promise<void>; destroy?: () => Promise<void> };
-    await disposable.cleanup?.().catch(() => undefined);
-    await disposable.destroy?.().catch(() => undefined);
+    await pdf.loadingTask.destroy();
   }
 }
 
@@ -297,19 +315,25 @@ function findEocd(buf: Buffer): number {
 
 type OrderedNode = Record<string, unknown>;
 
-function collectXmlText(nodes: unknown, opts: { paraTags: Set<string>; cellTag?: string; rowTag?: string }): string {
-  const lines: string[] = [];
+function collectXmlText(
+  nodes: unknown,
+  opts: { paraTags: Set<string>; cellTag?: string; rowTag?: string; textTag?: string },
+  maxChars = MAX_ZIP_TOTAL_BYTES,
+): { text: string; truncated: boolean } {
+  const output = new OfficeText(maxChars);
+  const excluded = new Set([":@", "w:del", "w:moveFrom", "w:delText", "w:instrText", "w:delInstrText"]);
+  let omittedCells = false;
 
-  const extractInline = (nodeList: unknown): string => {
+  const extractInline = (nodeList: unknown, parent?: string): string => {
     if (!Array.isArray(nodeList)) return "";
     let out = "";
     for (const item of nodeList as OrderedNode[]) {
       if ("#text" in item) {
-        out += String(item["#text"] ?? "");
+        if (!opts.textTag || opts.textTag === parent) out += String(item["#text"] ?? "");
         continue;
       }
       for (const [tag, value] of Object.entries(item)) {
-        if (tag === ":@") continue;
+        if (excluded.has(tag)) continue;
         if (tag === "w:tab" || tag === "text:tab") {
           out += "\t";
         } else if (tag === "w:br" || tag === "w:cr" || tag === "text:line-break" || tag === "a:br") {
@@ -317,40 +341,66 @@ function collectXmlText(nodes: unknown, opts: { paraTags: Set<string>; cellTag?:
         } else if (tag === "text:s") {
           out += " ";
         } else {
-          out += extractInline(value);
+          out += extractInline(value, tag);
         }
       }
     }
     return out;
   };
 
+  function* tableCells(children: unknown): Generator<OrderedNode> {
+    if (!Array.isArray(children)) return;
+    for (const item of children as OrderedNode[]) {
+      for (const [tag, value] of Object.entries(item)) {
+        if (excluded.has(tag) || tag === "#text") continue;
+        if (tag === opts.cellTag || tag === "table:covered-table-cell") yield item;
+        else yield* tableCells(value);
+      }
+    }
+  }
+
+  const appendRow = (row: OrderedNode, tag: string): void => {
+    const cells: string[] = [];
+    let column = 0;
+    for (const cell of tableCells(row[tag])) {
+      if (tag === "w:tr") {
+        cells.push(extractInline(cell["w:tc"]).replace(/\s+/g, " ").trim());
+        continue;
+      }
+      const attrs = (cell[":@"] ?? {}) as OrderedNode;
+      const repeat = odfRepeat(attrs["@_table:number-columns-repeated"]);
+      const displayed = extractInline(cell["table:table-cell"]).trim();
+      const value = "table:covered-table-cell" in cell ? "" : displayed || odfValue(attrs);
+      // Keep gaps between populated cells without expanding trailing blank padding.
+      const end = column + repeat;
+      if (value) {
+        if (end > MAX_XLSX_COLS) omittedCells = true;
+        if (column < MAX_XLSX_COLS) {
+          const text = value.replace(/\s+/g, " ");
+          while (cells.length < column) cells.push("");
+          while (cells.length < Math.min(end, MAX_XLSX_COLS)) cells.push(text);
+        }
+      }
+      column = Math.min(end, MAX_XLSX_COLS);
+    }
+    const attrs = row[":@"] as OrderedNode | undefined;
+    const rows = tag === "table:table-row" ? odfRepeat(attrs?.["@_table:number-rows-repeated"]) : 1;
+    output.appendRow(cells, rows);
+  };
+
   const walk = (nodeList: unknown): void => {
     if (!Array.isArray(nodeList)) return;
     for (const item of nodeList as OrderedNode[]) {
+      if (output.clipped) return;
       for (const [tag, value] of Object.entries(item)) {
-        if (tag === ":@" || tag === "#text") continue;
+        if (excluded.has(tag) || tag === "#text") continue;
         if (opts.rowTag && tag === opts.rowTag) {
-          const cells: string[] = [];
-          const findCells = (children: unknown) => {
-            if (!Array.isArray(children)) return;
-            for (const c of children as OrderedNode[]) {
-              for (const [ctag, cval] of Object.entries(c)) {
-                if (ctag === ":@" || ctag === "#text") continue;
-                if (ctag === opts.cellTag) {
-                  cells.push(extractInline(cval).replace(/\s+/g, " ").trim());
-                } else {
-                  findCells(cval);
-                }
-              }
-            }
-          };
-          findCells(value);
-          if (cells.some(Boolean)) lines.push(cells.join("\t"));
+          appendRow(item, tag);
           continue;
         }
         if (opts.paraTags.has(tag)) {
           const text = extractInline(value).trimEnd();
-          if (text.trim().length > 0) lines.push(text);
+          if (text.trim().length > 0) output.append((output.text ? "\n" : "") + text);
           continue;
         }
         walk(value);
@@ -359,7 +409,49 @@ function collectXmlText(nodes: unknown, opts: { paraTags: Set<string>; cellTag?:
   };
 
   walk(nodes);
-  return lines.join("\n");
+  return { text: output.text, truncated: omittedCells || output.clipped };
+}
+
+function odfRepeat(value: unknown): number {
+  return Math.max(1, Number.parseInt(String(value), 10) || 1);
+}
+
+function odfValue(attrs: OrderedNode): string {
+  return String(
+    attrs["@_office:value"] ??
+    attrs["@_office:string-value"] ??
+    attrs["@_office:date-value"] ??
+    attrs["@_office:time-value"] ??
+    attrs["@_office:boolean-value"] ??
+    "",
+  );
+}
+
+// Repeated ODS cells and XLSX shared strings can expand well beyond the XML size.
+class OfficeText {
+  text = "";
+  clipped = false;
+
+  constructor(public remaining: number) {}
+
+  append(value: string): boolean {
+    if (this.clipped) return false;
+    const part = clampText(value, this.remaining);
+    this.text += part.text;
+    this.remaining -= Buffer.byteLength(part.text);
+    this.clipped = part.truncated;
+    return !this.clipped;
+  }
+
+  appendRow(cells: string[], repeats = 1): void {
+    if (!cells.some(Boolean)) return;
+    for (let row = 0; row < repeats; row++) {
+      if (this.text && !this.append("\n")) return;
+      for (let i = 0; i < cells.length; i++) {
+        if (!this.append((i ? "\t" : "") + cells[i]!)) return;
+      }
+    }
+  }
 }
 
 function extractDocx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
@@ -370,20 +462,21 @@ function extractDocx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
       parts.push(name);
     }
   }
-  const chunks: string[] = [];
+  const output = new OfficeText(opts.maxChars);
   for (const part of parts) {
     const read = zip.get(part);
     if (!read) continue;
     const parsed = orderedXml.parse(assertSafeXml(read().toString("utf8")));
-    const text = collectXmlText(parsed, {
+    const result = collectXmlText(parsed, {
       paraTags: new Set(["w:p"]),
+      textTag: "w:t",
       rowTag: "w:tr",
       cellTag: "w:tc",
-    });
-    if (text) chunks.push(text);
+    }, output.remaining);
+    if (result.text) output.append((output.text ? "\n\n" : "") + result.text);
+    if (result.truncated || output.clipped) return { format: "docx", text: output.text, truncated: true };
   }
-  const clipped = clampText(chunks.join("\n\n"), opts.maxChars);
-  return { format: "docx", text: clipped.text, truncated: clipped.truncated };
+  return { format: "docx", text: output.text, truncated: false };
 }
 
 function asArray<T>(val: T | T[] | undefined): T[] {
@@ -422,26 +515,31 @@ function extractSharedStrings(zip: Map<string, () => Buffer>): string[] {
   if (!read) return [];
   const data = plainXml.parse(assertSafeXml(read().toString("utf8"))) as { sst?: { si?: unknown } };
   const items = asArray(data.sst?.si);
-  return items.map((si) => xmlScalar(si));
+  return items.map((si) => xmlScalar(si).replace(/[\r\n\t]+/g, " "));
 }
 
-function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
-  const zip = readZipEntries(bytes);
-  const shared = extractSharedStrings(zip);
-
+function officeRelationships(zip: Map<string, () => Buffer>, dir: string, part: string): Map<string, string> {
   const relMap = new Map<string, string>();
-  const relsRead = zip.get("xl/_rels/workbook.xml.rels");
+  const relsRead = zip.get(`${dir}/_rels/${part}.rels`);
   if (relsRead) {
     const relsData = plainXml.parse(assertSafeXml(relsRead().toString("utf8"))) as {
       Relationships?: { Relationship?: unknown };
     };
     for (const rel of asArray(relsData.Relationships?.Relationship) as Record<string, unknown>[]) {
+      if (rel["@_TargetMode"] === "External") continue;
       const id = String(rel["@_Id"] ?? "");
-      let target = String(rel["@_Target"] ?? "").replace(/^\/+/, "");
-      if (target && !target.startsWith("xl/")) target = `xl/${target}`;
+      let target = String(rel["@_Target"] ?? "").replace(/^(?:\.?\/)+/, "");
+      if (target && !target.startsWith(`${dir}/`)) target = `${dir}/${target}`;
       if (id && target) relMap.set(id, target);
     }
   }
+  return relMap;
+}
+
+function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
+  const zip = readZipEntries(bytes);
+  const shared = extractSharedStrings(zip);
+  const relMap = officeRelationships(zip, "xl", "workbook.xml");
 
   const sheetDefs: { name: string; path: string }[] = [];
   const wbRead = zip.get("xl/workbook.xml");
@@ -485,12 +583,11 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
     }
   }
 
-  const rendered: string[] = [];
+  const output = new OfficeText(opts.maxChars);
   let truncated = selected.length < sheetDefs.length;
-  let remaining = opts.maxChars;
 
   for (const sheet of selected) {
-    if (remaining <= 0) {
+    if (output.clipped || output.remaining <= (output.text ? 2 : 0)) {
       truncated = true;
       break;
     }
@@ -500,15 +597,10 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
       worksheet?: { sheetData?: { row?: unknown } };
     };
     const rows = asArray(data.worksheet?.sheetData?.row) as Record<string, unknown>[];
-    const header = `--- Sheet: ${sheet.name} ---`;
-    const sheetLines: string[] = [header];
-    let sheetChars = header.length;
+    output.append(`${output.text ? "\n\n" : ""}--- Sheet: ${sheet.name} ---`);
 
     for (const row of rows) {
-      if (sheetChars >= remaining) {
-        truncated = true;
-        break;
-      }
+      if (output.clipped) break;
       const cells = asArray(row.c) as Record<string, unknown>[];
       const values: string[] = [];
       for (const cell of cells) {
@@ -531,72 +623,89 @@ function extractXlsx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
         while (values.length < targetIdx) values.push("");
 
         const type = cell["@_t"];
-        let text = "";
-        if (type === "s") {
-          const idx = Number.parseInt(xmlScalar(cell.v), 10);
-          text = Number.isInteger(idx) && idx >= 0 && idx < shared.length ? shared[idx]! : "";
-        } else if (type === "inlineStr") {
-          text = xmlScalar(cell.is);
-        } else if (type === "b") {
-          const raw = xmlScalar(cell.v).trim().toLowerCase();
+        let text = xmlScalar(type === "inlineStr" ? cell.is : cell.v);
+        if (!text && cell.f !== undefined) {
+          const formula = xmlScalar(cell.f);
+          if (formula) text = formula.startsWith("=") ? formula : `=${formula}`;
+          else truncated = true;
+        } else if (type === "s") {
+          const idx = Number.parseInt(text, 10);
+          values[targetIdx] = Number.isInteger(idx) && idx >= 0 && idx < shared.length ? shared[idx]! : "";
+          continue;
+        } else if (type === "b" && text) {
+          const raw = text.trim().toLowerCase();
           text = raw === "1" || raw === "true" ? "TRUE" : "FALSE";
-        } else if (cell.v !== undefined) {
-          text = xmlScalar(cell.v);
         }
         values[targetIdx] = text.replace(/[\r\n\t]+/g, " ");
       }
-      if (values.some((v) => v.length > 0)) {
-        const line = values.join("\t");
-        sheetLines.push(line);
-        sheetChars += line.length + 1;
-      }
+      output.appendRow(values);
     }
-
-    const block = sheetLines.join("\n");
-    if (block.length > remaining) {
-      rendered.push(block.slice(0, remaining));
-      truncated = true;
-      remaining = 0;
-      break;
-    }
-    rendered.push(block);
-    remaining -= block.length + 2;
   }
 
   return {
     format: "xlsx",
-    text: rendered.join("\n\n"),
-    truncated,
+    text: output.text,
+    truncated: truncated || output.clipped,
     sheets: allSheetNames,
   };
 }
 
+function pptxSlidePaths(zip: Map<string, () => Buffer>): (string | undefined)[] {
+  const read = zip.get("ppt/presentation.xml");
+  if (!read) {
+    return [...zip.keys()]
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }
+  const data = plainXml.parse(assertSafeXml(read().toString("utf8"))) as {
+    "p:presentation"?: { "p:sldIdLst"?: { "p:sldId"?: OrderedNode | OrderedNode[] } };
+  };
+  const slides = asArray(data["p:presentation"]?.["p:sldIdLst"]?.["p:sldId"]);
+  const rels = officeRelationships(zip, "ppt", "presentation.xml");
+  // Retain the page number of each entry, even when a relationship is missing.
+  return slides.map((slide) => {
+    const target = rels.get(String(slide["@_r:id"] ?? ""));
+    return target && /^ppt\/slides\/[^/]+\.xml$/i.test(target) ? target : undefined;
+  });
+}
+
 function extractPptx(bytes: Buffer, opts: ExtractOptions): ExtractedDocument {
   const zip = readZipEntries(bytes);
-  const slidePaths = [...zip.keys()]
-    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
+  const slidePaths = pptxSlidePaths(zip);
   const totalPages = slidePaths.length;
-  const startPage = Math.max(1, Math.min(opts.startPage ?? 1, Math.max(1, totalPages)));
-  const endPage = Math.max(startPage, Math.min(opts.endPage ?? totalPages, Math.max(1, totalPages)));
+  if (!totalPages) return { format: "pptx", text: "", truncated: false, totalPages };
+  const startPage = Math.max(1, Math.min(opts.startPage ?? 1, totalPages));
+  const endPage = Math.max(startPage, Math.min(opts.endPage ?? totalPages, totalPages));
 
-  const slides: string[] = [];
-  for (let i = startPage - 1; i < endPage && i < slidePaths.length; i++) {
-    const read = zip.get(slidePaths[i]!);
-    if (!read) continue;
+  const output = new OfficeText(opts.maxChars);
+  let lastPage: number | undefined;
+  let truncated = startPage > 1 || endPage < totalPages;
+  for (let i = startPage - 1; i < endPage; i++) {
+    const separator = output.text ? "\n\n" : "";
+    if (output.remaining <= separator.length) {
+      truncated = true;
+      break;
+    }
+    const path = slidePaths[i];
+    const read = path && zip.get(path);
+    if (!read) {
+      truncated = true;
+      continue;
+    }
     const parsed = orderedXml.parse(assertSafeXml(read().toString("utf8")));
-    const text = collectXmlText(parsed, { paraTags: new Set(["a:p"]) });
-    slides.push(`--- Slide ${i + 1} ---\n${text.trim()}`);
+    const slide = collectXmlText(parsed, { paraTags: new Set(["a:p"]), textTag: "a:t" });
+    output.append(`${separator}--- Slide ${i + 1} ---\n${slide.text.trim()}`);
+    truncated ||= slide.truncated;
+    lastPage = i + 1;
+    if (output.clipped) break;
   }
-  const clipped = clampText(slides.join("\n\n"), opts.maxChars);
   return {
     format: "pptx",
-    text: clipped.text,
-    truncated: clipped.truncated || startPage > 1 || endPage < totalPages,
+    text: output.text,
+    truncated: truncated || output.clipped,
     totalPages,
     startPage,
-    endPage,
+    endPage: lastPage,
   };
 }
 
@@ -611,11 +720,10 @@ function extractOpenDocument(
     throw new Error(`Invalid ${format.toUpperCase()} document: missing content.xml`);
   }
   const parsed = orderedXml.parse(assertSafeXml(read().toString("utf8")));
-  const text = collectXmlText(parsed, {
+  const result = collectXmlText(parsed, {
     paraTags: new Set(["text:p", "text:h"]),
     rowTag: "table:table-row",
     cellTag: "table:table-cell",
-  });
-  const clipped = clampText(text, opts.maxChars);
-  return { format, text: clipped.text, truncated: clipped.truncated };
+  }, Math.min(opts.maxChars, MAX_ZIP_TOTAL_BYTES));
+  return { format, ...result };
 }

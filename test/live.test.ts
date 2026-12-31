@@ -1,23 +1,58 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { readFile } from "node:fs/promises";
+import { it } from "node:test";
+import type { StoredTokens, TokenStore } from "../src/auth/token-store.ts";
 import { loadConfig } from "../src/config.ts";
-import { JottaClient } from "../src/jotta/client.ts";
+import { JottaClient, JottaError } from "../src/jotta/client.ts";
+import { buildDirectoryTree, searchFiles } from "../src/search.ts";
 
 const enabled = process.env.JOTTACLOUD_LIVE_TEST === "1";
 
-describe("live Jottacloud", { skip: !enabled }, () => {
-  it("lists Archive and can liststream-search", async () => {
-    const config = loadConfig();
-    const client = new JottaClient(config);
+// A one-off smoke test can sign in without touching the user's existing session.
+function memoryStore(): Pick<TokenStore, "read" | "write" | "withLock"> {
+  let tokens: StoredTokens | undefined;
+  return {
+    read: async () => tokens,
+    write: async (next) => { tokens = next; },
+    withLock: (fn) => fn(),
+  };
+}
+
+it("live Jottacloud read-only metadata, search and tree", { skip: !enabled, timeout: 120_000 }, async (t) => {
+  const config = { ...loadConfig(), readOnly: true, localStagingDir: undefined };
+  config.limits.searchMaxVisits = 4;
+  const loginFile = process.env.JOTTACLOUD_LIVE_LOGIN_FILE;
+  let step = "sign-in";
+  try {
+    if (loginFile) config.loginToken = (await readFile(loginFile, "utf8")).trim();
+    const client = new JottaClient(config, loginFile ? memoryStore() : undefined);
     await client.ensureReady();
 
-    const root = await client.getNode(config.roots[0] ?? "/Archive");
-    assert.equal(root.kind, "folder");
+    step = "mount discovery";
+    const path = config.roots[0]!;
+    const { device, mount } = client.map(path);
+    assert.ok((await client.listMounts(device)).includes(`/${mount}`));
 
-    const mounts = await client.listMounts();
-    assert.ok(mounts.some((m) => m === "/Archive" || m === "/Sync"));
+    step = "folder listing";
+    const root = await client.getNode(path);
+    assert.ok(root.kind === "folder" && root.path === path);
+    const hasChildren = [...root.files, ...root.folders].some((entry) => !entry.deleted);
 
-    const stream = await client.liststream(config.roots[0] ?? "/Archive");
-    assert.ok(Array.isArray(stream));
-  });
+    step = "search";
+    const search = await searchFiles(client, config, { path, limit: 5 });
+    assert.ok(!hasChildren || search.totalMatches > 0);
+    assert.ok(search.matches.every((entry) => entry.path.startsWith(`${path}/`)));
+    t.diagnostic(`Search used ${search.method}.`);
+
+    step = "directory tree";
+    const tree = await buildDirectoryTree(client, config, { path, max_depth: 1, max_entries: 5 });
+    assert.ok(!hasChildren || tree.entriesReturned > 0);
+    assert.ok(tree.entriesReturned <= 5);
+    t.diagnostic(`Tree used ${tree.method}${tree.cached ? " (cached)" : ""}.`);
+  } catch (err) {
+    // Never put response bodies, account details or private filenames in TAP logs.
+    const hint = err instanceof JottaError && err.status ? ` (HTTP ${err.status})`
+      : err instanceof Error && err.message.startsWith("Not logged in.") ? " (no session or login token)" : "";
+    throw new Error(`Live check failed during ${step}${hint}.`);
+  }
 });

@@ -84,6 +84,43 @@ describe("parseJfsXml", () => {
 });
 
 describe("parseListstreamXml", () => {
+  it("reads path-only folders and files in wrapped streams without inventing names", () => {
+    const entries = parseListstreamXml(`<?xml version="1.0"?>
+      <liststream>
+        <folders>
+          <folder><path xml:space="preserve">/user1/Jotta/Archive/Empty &amp; old/</path></folder>
+          <folder deleted="true"><path>/Archive/removed</path></folder>
+          <folder name="named"><path>/Archive</path></folder>
+          <folder name="docs"><path>/Archive/docs</path></folder>
+          <folder/>
+        </folders>
+        <files>
+          <file><path>/Archive/docs</path><filename>readme.txt</filename></file>
+          <file><path>/Archive/docs</path></file>
+        </files>
+      </liststream>`, { username: "user1" });
+    assert.deepEqual(entries.map(({ name, path }) => [name, path]), [
+      ["Empty & old", "/Archive/Empty & old"],
+      ["removed", "/Archive/removed"],
+      ["named", "/Archive/named"],
+      ["docs", "/Archive/docs"],
+      ["readme.txt", "/Archive/docs/readme.txt"],
+    ]);
+    assert.equal(entries[1]?.deleted, true);
+  });
+
+  it("preserves custom device roots on folders and surfaces wrapped JFS errors", () => {
+    const entries = parseListstreamXml(
+      "<result><folder><path>/user1/Laptop/Backup/photos</path></folder></result>",
+      { username: "user1", device: "Laptop", devicePrefix: "/@Laptop" },
+    );
+    assert.equal(entries[0]?.path, "/@Laptop/Backup/photos");
+    assert.throws(
+      () => parseListstreamXml("<liststream><error><code>403</code><message>Denied</message></error></liststream>"),
+      /403.*Denied/,
+    );
+  });
+
   it("parses concatenated file elements with mount-relative paths", () => {
     const xml = `<file>
   <path>/Archive/docs</path>

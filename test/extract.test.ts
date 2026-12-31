@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { getDocumentProxy } from "unpdf";
 import { detectDocumentFormat, extractDocumentText, readZipEntries } from "../src/extract.ts";
-import { buildMinimalPdf, buildZip } from "./helpers.ts";
+import { buildMinimalPdf, buildJapanesePdf, buildZip } from "./helpers.ts";
 
 describe("document text extraction", () => {
   it("detects supported document formats", () => {
@@ -33,6 +34,39 @@ describe("document text extraction", () => {
     assert.equal(page2.truncated, true);
     assert.ok(!page2.text.includes("Page One"));
     assert.ok(page2.text.includes("4200 NOK"));
+  });
+
+  it("releases the PDF loading task on each complete or truncated read", async (t) => {
+    const bytes = buildMinimalPdf(["release me"]);
+    const sample = await getDocumentProxy(new Uint8Array(bytes));
+    const prototype = Object.getPrototypeOf(sample.loadingTask);
+    await sample.loadingTask.destroy();
+    const destroy = t.mock.method(prototype, "destroy");
+    for (const maxChars of [500, 4, 500]) {
+      await extractDocumentText(bytes, { name: "test.pdf", maxChars });
+    }
+    assert.equal(destroy.mock.callCount(), 3);
+    for (const call of destroy.mock.calls) assert.equal(call.this.destroyed, true);
+  });
+
+  it("decodes Japanese character maps offline and stops at UTF-8 byte boundaries", async () => {
+    const bytes = buildJapanesePdf();
+    const full = await extractDocumentText(bytes, { name: "sample.pdf", maxChars: 1024 });
+    assert.match(full.text, /日本語/);
+    const cap = Buffer.byteLength(full.text) - 1;
+    const part = await extractDocumentText(bytes, { name: "sample.pdf", maxChars: cap });
+    assert.ok(part.truncated);
+    assert.ok(Buffer.byteLength(part.text) <= cap);
+    assert.match(part.text, /日本$/);
+  });
+
+  it("does not split amounts across adjacent text runs", async () => {
+    const bytes = buildMinimalPdf([""], {
+      font: "/Subtype /Type1 /BaseFont /Helvetica",
+      operators: "(12) Tj /F1 10 Tf (34) Tj",
+    });
+    const doc = await extractDocumentText(bytes, { name: "invoice.pdf", maxChars: 1024 });
+    assert.match(doc.text, /1234/);
   });
 
   it("extracts paragraphs and tables from DOCX (deflated ZIP)", async () => {

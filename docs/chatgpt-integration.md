@@ -5,11 +5,11 @@ Status: source implementation, 2026-10-01. This is a private integration to one 
 ## What is included
 
 - A portable MCP Apps file browser with OpenAI sidebar/thread entrypoint metadata.
-- Configured root navigation, breadcrumbs, paginated listings and bounded file-name search. Search does not scan document text and explicitly reports limits.
-- Safe text previews (rendered as text, never HTML) and small raster-image previews. SVG, PDF and Office previews/text extraction are not supported. Large images remain metadata-only.
+- Configured root navigation, breadcrumbs, paginated listings and bounded file-name search. The browser searches file names and reports limits.
+- Safe text previews (rendered as text, never HTML) and small raster-image previews. The browser has no SVG, PDF or Office preview. Large images remain metadata-only.
 - Explicit Use in conversation: select the file, add bounded source content and provenance through `ui/update-model-context`, then send the selection through `ui/message`. Viewing a preview does not send those bytes to the model. Host rejection is shown as an error rather than a success.
-- An HTTP MCP exposing only these read operations. The existing optional stdio write tools are never registered by the HTTP service.
-- A private OAuth authorization-code flow with S256 PKCE, exact owner-approved redirect URIs, browser consent, a separate connection password, short-lived access tokens, refresh rotation/replay rejection and revocation. OAuth token hashes are persisted separately from Jottacloud refresh tokens in a 0600 store. Existing grants are invalid when the issuer or configured root policy changes.
+- HTTP exposes the browser by default. Opting into `JOTTACLOUD_HTTP_AGENT_TOOLS=1` also enables read-only agent tools for content search and document extraction. The existing optional stdio write tools are never registered by the HTTP service.
+- A private OAuth authorization-code flow with S256 PKCE, exact owner-approved redirect URIs, browser consent, a separate connection password, short-lived access tokens, refresh rotation/replay rejection and revocation. OAuth token hashes are persisted separately from Jottacloud refresh tokens in a 0600 store. Existing grants are invalid when the issuer, configured roots or HTTP agent tool policy changes.
 - Standalone Claude Code and portable OpenAI local plugin packages, both with the same shared skill and bundled stdio server.
 
 ## Run locally
@@ -65,7 +65,7 @@ claude --plugin-dir ./artifacts/plugins/claude
 
 Expose the OpenAI folder through a local marketplace following OpenAI's package guide. It uses root `plugin.json` and `mcp.json` with the Agent Plugins schemas and `${PLUGIN_ROOT}` for its bundled server. Local installation is separate from public ChatGPT submission. No user marketplace/config files are changed by the build.
 
-Both local packages force read-only mode and inherit configured roots from their host. They do not include credentials. If running both clients, log in independently with separate token stores/independent login tokens per client; never duplicate a rotating refresh-token store.
+Both local packages force read-only mode and inherit configured roots from their host. They do not include credentials. Clients on the same host can share one local token store and coordinate refresh. Provision independent sessions on separate hosts and never copy a rotating refresh-token store.
 
 ## Acceptance and remaining gates
 
@@ -78,7 +78,7 @@ Before calling this usable in ChatGPT:
 3. Complete a real ChatGPT OAuth/DCR connection and check the actual host bridge, sidebar/thread entrypoints, navigation, preview and Use in conversation against known test files in those roots.
 4. Verify denied paths and signed-out/expired-token behavior in that environment. Capture evidence without private file bytes or credentials.
 
-Public distribution is a separate delivery: multi-user identities and token stores, isolated account authority, onboarding/account removal, public listing/privacy/support metadata and the provider's submission review. No UserInfo endpoint or verified email claim is fabricated by this private provider. PDF/Office extraction, native composer mentions, content search, uploads and write workflows are separate follow-ups.
+Public distribution is a separate delivery: multi-user identities and token stores, isolated account authority, onboarding/account removal, public listing/privacy/support metadata and the provider's submission review. No UserInfo endpoint or verified email claim is fabricated by this private provider. Native composer mentions, browser document previews, uploads and HTTP write workflows remain out of scope.
 
 ## References
 
